@@ -555,7 +555,10 @@ def _dispatch_handler(*, known_player: bool = True) -> Any:
     cli._handle_menu = AsyncMock(return_value={"item_loop": [{"id": "preset1", "text": "Preset"}]})
     handler.provider = SimpleNamespace(
         slimproto=SimpleNamespace(
-            get_player=lambda _id: object() if known_player else None, cli=cli
+            get_player=lambda _id: (
+                SimpleNamespace(device_type="squeezeplay") if known_player else None
+            ),
+            cli=cli,
         )
     )
     return handler

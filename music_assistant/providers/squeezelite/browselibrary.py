@@ -1849,8 +1849,14 @@ class BrowseLibraryHandler:
         :param player_id: The device the lists are for.
         :param kwargs: The parameters of the browselibrary request, changed in place.
         """
+        device = self._slimproto.get_player(player_id)
+        default = (
+            TRACK_SELECT_PLAY
+            if device and device.device_type in ("boom", "squeezebox2")
+            else TRACK_SELECT_ADD
+        )
         kwargs[TRACK_SELECT_KWARG] = self.mass.config.get_protocol_value(
-            str(player_id), CONF_TRACK_SELECT, TRACK_SELECT_ADD
+            str(player_id), CONF_TRACK_SELECT, default
         )
         queue = self.mass.player_queues.get(self._mass_player_id(player_id))
         kwargs[QUEUE_IDLE_KWARG] = queue is None or queue.state == PlaybackState.IDLE

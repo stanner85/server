@@ -1098,6 +1098,25 @@ def _button_event(data: dict[str, int | str]) -> SlimEvent:
     return SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data=data)
 
 
+async def test_boom_sleep_cycle() -> None:
+    """Repeated remote sleep presses step through timed choices and cancel."""
+    player, mass = _player_with_mocked_mass()
+    player._player = MagicMock(player_id="kitchen")
+    player._has_vfd = True
+    player.client = MagicMock(powered=True, current_media=None)
+    player.client.display_control.disabled = False
+    player.client.show_menu = AsyncMock()
+    mass.players.get_sleep_timer.side_effect = [None, time.time() + 900, time.time() + 5400]
+    press = _button_event({"type": "ir", "code": RemoteCode.SLEEP})
+    await player._handle_player_button_event(press)
+    mass.players.set_sleep_timer.assert_called_with("kitchen", seconds=900)
+    await player._handle_player_button_event(press)
+    mass.players.set_sleep_timer.assert_called_with("kitchen", seconds=1800)
+    await player._handle_player_button_event(press)
+    mass.players.clear_sleep_timer.assert_called_once_with("kitchen")
+    player.client.show_menu.assert_awaited_with("Sleep timer", "Off", duration=3)
+
+
 @pytest.mark.parametrize(
     ("data", "target", "command", "played"),
     [

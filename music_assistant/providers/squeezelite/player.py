@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
@@ -19,6 +20,7 @@ from music_assistant_models.enums import (
     PlayerFeature,
     ProtocolRole,
     RepeatMode,
+    SleepTimerMode,
 )
 from music_assistant_models.errors import MusicAssistantError
 
@@ -53,7 +55,9 @@ from .constants import (
     SAMPLE_RATES,
     SIX_PRESET_MODELS,
     STATE_MAP,
+    TRACK_SELECT_PLAY,
 )
+from .vfd import VFDMenu
 
 if TYPE_CHECKING:
     from aioslimproto.client import SlimClient
@@ -109,6 +113,8 @@ class SqueezelitePlayer(PlayerProtocol):
     sendspin_bridge: SendspinSqueezeliteBridge | None = None
     # set once the player is set up: a state reported before that is not saved
     _power_tracking: bool = False
+    _vfd_menu: VFDMenu | None = None
+    _has_vfd = False
     # set once the saved mute has been restored: the mute a player starts with is not a choice made
     # by the user, so it is not saved
     _mute_tracking: bool = False
@@ -122,6 +128,7 @@ class SqueezelitePlayer(PlayerProtocol):
         """Initialize the Squeezelite Player."""
         super().__init__(provider, protocol_id)
         self.client = client
+        self._has_vfd = client.device_type in ("boom", "squeezebox2")
         self._provider: SqueezelitePlayerProvider = provider
         # Set static player attributes
         self._attr_supported_features = {
@@ -149,6 +156,8 @@ class SqueezelitePlayer(PlayerProtocol):
     @property
     def default_playback_quality(self) -> PlaybackQuality:
         """Return the playback quality level to use when the user picked none."""
+        if self._has_vfd:
+            return PlaybackQuality.LOSSLESS_COMPRESSED
         return PlaybackQuality.LOSSLESS_UNCOMPRESSED
 
     @property
@@ -271,8 +280,10 @@ class SqueezelitePlayer(PlayerProtocol):
             *self._firmware_hint(),
             *preset_entries,
             CONF_ENTRY_SYNC_ADJUST,
-            CONF_ENTRY_TRACK_SELECT,
-            CONF_ENTRY_DISPLAY,
+            replace(CONF_ENTRY_TRACK_SELECT, default_value=TRACK_SELECT_PLAY)
+            if self._has_vfd
+            else CONF_ENTRY_TRACK_SELECT,
+            self._display_entry(),
             CONF_ENTRY_VISUALIZATION,
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
             await browseuser.config_entry(self.mass, self.protocol_id),
@@ -538,6 +549,10 @@ class SqueezelitePlayer(PlayerProtocol):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
+        if event_data.startswith("button ") and await self._navigate_vfd(
+            {"type": "cli", "key": event_data.removeprefix("button ").partition(" ")[0]}
+        ):
+            return
         if not (queue := self._active_queue()):
             return
         if event_data.startswith("button preset_") and event_data.endswith(".single"):
@@ -585,17 +600,67 @@ class SqueezelitePlayer(PlayerProtocol):
                 await self.mass.player_queues.seek(queue.queue_id, int(param))
         self.logger.log(VERBOSE_LOG_LEVEL, "CLI Event: %s", event_data)
 
+    async def _navigate_vfd(self, data: dict[str, int | str]) -> bool:
+        """Dispatch navigation on players with a server-rendered display."""
+        if not self._has_vfd or self.client.display_control.disabled:
+            return False
+        if self._vfd_menu is None or self._vfd_menu.client is not self.client:
+            self._vfd_menu = VFDMenu(self.client, self._provider.browse_handler)
+        return await self._vfd_menu.handle(data)
+
+    async def _cycle_sleep_timer(self) -> None:
+        """Cycle LMS sleep intervals, inserting the end of a playing track in order."""
+        if not self.player or not self.client.powered:
+            return
+        player_id = self.player.player_id
+        players = self.mass.players
+        try:
+            expires = players.get_sleep_timer(player_id)
+            current = max(0, round((expires - time.time()) / 60)) if expires else 0
+            remaining = 0.0
+            if self.client.current_media and self.player.playback_state == PlaybackState.PLAYING:
+                duration = self.client.current_media.metadata.get("duration") or 0
+                remaining = max(0, duration - self.client.elapsed_seconds)
+            at_end = self.player.sleep_timer_mode == SleepTimerMode.END_OF_ITEM
+            if at_end:
+                current = round(remaining / 60)
+            minutes = next((m for m in (15, 30, 45, 60, 90) if m > current), 0)
+            if (
+                not at_end
+                and remaining > current * 60
+                and (not minutes or round(remaining / 60) <= minutes)
+            ):
+                players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+                label = "End of track"
+            elif minutes:
+                players.set_sleep_timer(player_id, seconds=minutes * 60)
+                label = f"{minutes} minutes"
+            else:
+                players.clear_sleep_timer(player_id)
+                label = "Off"
+        except MusicAssistantError as err:
+            self.logger.warning("Failed to set sleep timer: %s", err)
+            label = "Unavailable"
+        if not self.client.display_control.disabled:
+            await self.client.show_menu("Sleep timer", label, duration=3)
+
     async def _handle_player_button_event(self, event: SlimEvent) -> None:
         """
         Handle a button or remote key of the device that aioslimproto passed on.
 
         aioslimproto passes play and pause on when the device can not act on them itself,
         such as on a stopped device: play starts playback on the player and pause toggles
-        it, which reaches the group that owns its playback. Other buttons are ignored.
+        it, which reaches the group that owns its playback. On VFD players an open menu
+        handles selection and playback of the highlighted item first.
 
         :param event: The button event of the device.
         """
+        if isinstance(event.data, dict) and await self._navigate_vfd(event.data):
+            return
         match event.data:
+            case {"type": "ir", "code": RemoteCode.SLEEP} if self._has_vfd:
+                await self._cycle_sleep_timer()
+                return
             case {"type": "butn", "button": ButtonCode.PLAY} | {
                 "type": "ir",
                 "code": RemoteCode.PLAY,
@@ -606,6 +671,28 @@ class SqueezelitePlayer(PlayerProtocol):
                 "code": RemoteCode.PAUSE,
             }:
                 command = self.mass.players.cmd_play_pause
+            case {"type": "butn", "button": ButtonCode.FORWARD} | {
+                "type": "ir",
+                "code": RemoteCode.FORWARD,
+            } if self._has_vfd:
+                command = self.mass.players.cmd_next_track
+            case {"type": "butn", "button": ButtonCode.REWIND} | {
+                "type": "ir",
+                "code": RemoteCode.REWIND,
+            } if self._has_vfd:
+                command = self.mass.players.cmd_previous_track
+            case {"type": "butn", "button": int(button)} if (
+                self._has_vfd and ButtonCode.PRESET_1 <= button <= ButtonCode.PRESET_6
+            ):
+                preset = button - ButtonCode.PRESET_1 + 1
+                await self._handle_player_cli_event(
+                    SlimEvent(
+                        type=SlimEventType.PLAYER_CLI_EVENT,
+                        player_id=self.protocol_id,
+                        data=f"button preset_{preset}.single",
+                    )
+                )
+                return
             case _:
                 return
         if self.player is None:
@@ -616,7 +703,7 @@ class SqueezelitePlayer(PlayerProtocol):
             await command(player_id)
         except MusicAssistantError as err:
             self.logger.warning(
-                "Failed to handle the play or pause button of %s: %s", self.display_name, err
+                "Failed to handle a transport button of %s: %s", self.display_name, err
             )
 
     def _firmware_hint(self) -> list[ConfigEntry]:
@@ -721,12 +808,18 @@ class SqueezelitePlayer(PlayerProtocol):
             preset_items.pop()
         self.client.presets = preset_items
 
+    def _display_entry(self) -> ConfigEntry:
+        """Enable the built-in VFD by default on dedicated Squeezebox hardware."""
+        if self._has_vfd:
+            return replace(CONF_ENTRY_DISPLAY, default_value=True)
+        return CONF_ENTRY_DISPLAY
+
     async def _set_display(self) -> None:
         """Set the display config for a player."""
         display_enabled = self.mass.config.get_protocol_value(
             self.protocol_id,
             CONF_ENTRY_DISPLAY.key,
-            CONF_ENTRY_DISPLAY.default_value,
+            self._display_entry().default_value,
         )
         visualization = self.mass.config.get_protocol_value(
             self.protocol_id,
