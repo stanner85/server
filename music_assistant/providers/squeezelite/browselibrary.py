@@ -1803,6 +1803,7 @@ class BrowseLibraryHandler:
             return haextras_reply  # HA-EXTRAS
 
         handlers = {
+            "sync": self._handle_sync,
             "playlistcontrol": self._handle_playlistcontrol,
             "trackinfo": self._handle_trackinfo,
             "albuminfo": self._handle_albuminfo,
@@ -3033,6 +3034,38 @@ class BrowseLibraryHandler:
             mass_player and mass_player.group_members
         )
         return queue.queue_id, in_group
+
+    async def _handle_sync(self, command: SlimCLICommand) -> dict[str, Any]:
+        """Join a connected Squeezebox to the addressed leader, or detach with sync -."""
+        leader = command.player_id
+        if not leader or not self._slimproto.get_player(leader):
+            raise NotImplementedError
+        target = self.mass.players.get_player_id_of_protocol(leader)
+        if not target or not (player := self.mass.players.get_player(target)):
+            raise NotImplementedError
+        argument = str(command.args[0]) if command.args else "?"
+        if argument == "?":
+            ids = set(player.group_members)
+            if player.synced_to:
+                ids.add(player.synced_to)
+            return {
+                "_sync": ",".join(
+                    peer.player_id
+                    for peer in self._slimproto.players
+                    if peer.player_id != leader and self._mass_player_id(peer.player_id) in ids
+                )
+                or "-"
+            }
+        if argument == "-":
+            await self.mass.players.cmd_ungroup(target)
+        elif argument != leader and self._slimproto.get_player(argument):
+            member = self.mass.players.get_player_id_of_protocol(argument)
+            if not member or member == target:
+                raise NotImplementedError
+            await self.mass.players.cmd_group(member, target)
+        else:
+            raise NotImplementedError
+        return {}
 
     async def _handle_playlist(self, slim_command: SlimCLICommand) -> None:
         """

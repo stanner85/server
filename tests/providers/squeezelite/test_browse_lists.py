@@ -565,6 +565,28 @@ def _command(command: str, *args: Any, **kwargs: Any) -> SimpleNamespace:
     return SimpleNamespace(command=command, player_id="p1", args=list(args), kwargs=kwargs)
 
 
+async def test_lms_sync_uses_only_connected_protocols() -> None:
+    """Sync maps the peer and leader to MA player ids before grouping."""
+    handler = _dispatch_handler()
+    players = handler.mass.players
+    players.get_player_id_of_protocol = {"p1": "leader", "p2": "member"}.get
+    players.get_player = lambda _: SimpleNamespace(
+        group_members=["leader", "member"], synced_to=None
+    )
+    players.cmd_group = AsyncMock()
+    players.cmd_ungroup = AsyncMock()
+    slim = handler.provider.slimproto
+    slim.players = [SimpleNamespace(player_id=key) for key in ("p1", "p2")]
+    slim.get_player = lambda key: next((p for p in slim.players if p.player_id == key), None)
+    await handler._handle_sync(_command("sync", "p2"))
+    players.cmd_group.assert_awaited_once_with("member", "leader")
+    assert await handler._handle_sync(_command("sync", "?")) == {"_sync": "p2"}
+    with pytest.raises(NotImplementedError):
+        await handler._handle_sync(_command("sync", "unknown"))
+    await handler._handle_sync(_command("sync", "-"))
+    players.cmd_ungroup.assert_awaited_once_with("leader")
+
+
 async def test_the_menu_command_adds_the_ha_extras_entry_but_no_presets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
