@@ -1475,6 +1475,24 @@ async def test_the_hello_lists_the_formats_of_the_player(
     assert (requirements.sample_rate, requirements.bit_depth) == listed[0]
 
 
+async def test_legacy_rate_limit_only_changes_bridge_hello(
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A local Sendspin limit leaves native playback and other rates alone."""
+    monkeypatch.setenv("SLIMPROTO_SENDSPIN_16BIT_RATES", "48000")
+    rig.client.device_type = "boom"
+    formats = [(44100, 24), (44100, 16), (48000, 24), (48000, 16)]
+    rig.protocol.get_supported_sample_rates.return_value = formats
+    await rig.bridge.start()
+    hello = rig.server.register_external_player.call_args.args[0]
+    assert [(fmt.sample_rate, fmt.bit_depth) for fmt in hello.player_support.supported_formats] == [
+        (44100, 24),
+        (44100, 16),
+        (48000, 16),
+    ]
+    assert (48000, 24) in rig.protocol.get_supported_sample_rates()
+
+
 async def test_a_stream_is_in_the_format_sendspin_prefers(rig: _Rig) -> None:
     """The player is asked for and served the format the role has when the stream starts."""
     await rig.start_hires()
@@ -2052,6 +2070,18 @@ async def test_a_flac_stream_decodes_to_what_the_writer_made(flac_rig: _Rig) -> 
     steps = [second - first for first, second in pairwise(_frames(player.pcm())) if first >= 0]
     assert set(steps) <= {0, 1}
     assert -steps.count(0) == rig.dropped(session)
+
+
+def test_hardware_retry_keeps_original_chunk_timing() -> None:
+    """On retry only the output depth changes, even across a split input chunk."""
+    output = AudioFormat(content_type=ContentType.FLAC, sample_rate=48000, bit_depth=16, channels=2)
+    retry = BridgeSession(output, 0, hardware=True, input_depth=24)
+    retry.add(_chunk_24(0, 0, 2400))
+    retry.add(_chunk_24(0, 2400, 2400))
+    pcm = retry.take(0, 1200) + retry.take(1200, 3600)
+    expected = b"".join(struct.pack("<hh", i >> 8, i >> 8) for i in range(1, 4801))
+    assert pcm == expected
+    assert decode_flac(retry.encode(pcm) + retry.flush()) == (expected, 48000, 16)
 
 
 async def test_24_bit_audio_reaches_a_flac_player_bit_for_bit(flac_rig: _Rig) -> None:

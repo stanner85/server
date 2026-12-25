@@ -17,9 +17,9 @@ reports, and once it has little left to correct the bridge keeps the stream seco
 of what the player plays, as far as Sendspin delivered its audio, so the player plays on
 through a stall of its network.
 
-The stream is FLAC or PCM, by the playback quality setting of the player and what the player
-says it plays, in no more bits than the audio of its playback session has. A player whose
-FLAC stream fails before it played ``MIN_PLAYED_US`` is sent PCM from then on.
+The stream is FLAC or PCM. Legacy hardware uses compact FLAC when available, with
+extra startup buffering. A hardware underrun retries at 16 bits within the current
+Sendspin stream. This leaves the native protocol's playback quality untouched.
 
 Audio flow:
 Sendspin PushStream -> BridgePlayerRole.on_audio_chunk -> session -> HTTP stream -> player
@@ -28,6 +28,8 @@ Sendspin PushStream -> BridgePlayerRole.on_audio_chunk -> session -> HTTP stream
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import secrets
 from collections import deque
 from collections.abc import Callable
@@ -150,6 +152,15 @@ START_TIMEOUT_SECONDS: float = 10.0
 BRIDGE_REQUIRED_LEAD_MS: int = 2000
 BRIDGE_MIN_BUFFER_MS: int = 2000
 
+# Legacy hardware needs enough time to fill its own buffers before the timed
+# start. A successful HTTP write only means the server socket accepted the data.
+HARDWARE_LEAD_MS = 4500
+HARDWARE_PREROLL_US = 750_000
+HARDWARE_START_AHEAD_US = 1_200_000
+HARDWARE_LEAD_IN_US = 2_500_000
+HARDWARE_STREAM_LEAD_US = 2_500_000
+TIMING_LOG_LEVEL = logging.INFO if os.getenv("SLIMPROTO_LOG_TIMING") == "1" else VERBOSE_LOG_LEVEL
+
 # The player is asked for its status this often (seconds) during a session. Faster while
 # its clock is not mapped yet, so the first start does not have to wait for it, and from
 # the instant it is told to start until its start is corrected, which takes a few reports.
@@ -157,12 +168,16 @@ STATUS_POLL_INTERVAL: float = 0.25
 STATUS_POLL_INTERVAL_FAST: float = 0.05
 # Status requests still waiting for their reply that are remembered.
 MAX_PENDING_STATUS: int = 8
+# At 50 ms per poll, eight tokens expire after just 400 ms. The Radio may
+# batch replies while closing a stream, especially during a rate switch.
+HARDWARE_PENDING_STATUS = 64
 # Status requests carry a token with this bit set: the heartbeat of aioslimproto counts
 # up from 1 and a status the player sends unasked carries 0.
 STATUS_TOKEN_BIT: int = 1 << 31
 # A mapping of the player's clock that got no reply for this long is learned again: the
 # clocks drift apart, by a millisecond in ten seconds at 100 ppm.
 CLOCK_MAX_AGE_US: int = 10_000_000
+HARDWARE_CLOCK_MAX_AGE_US = 60_000_000
 # A session waits this long (seconds) for the mapping of the player's clock before it
 # requests its stream. A player answers late while it sets a stream up, and a mapping
 # learned from those replies is off by half of what they took.
@@ -250,6 +265,9 @@ class BridgeSession:
         audio_format: AudioFormat,
         timeline_shift_us: int,
         chunks: deque[AudioChunk] | None = None,
+        *,
+        hardware: bool = False,
+        input_depth: int | None = None,
     ) -> None:
         """
         Initialize a session that waits for its player and its first chunk.
@@ -258,15 +276,16 @@ class BridgeSession:
         :param timeline_shift_us: How much later than its Sendspin timestamp audio is due
             on this player.
         :param chunks: Chunks a session before this one did not play yet.
+        :param hardware: Allow extra startup buffering on legacy players.
+        :param input_depth: Original Sendspin sample depth when retrying a stream.
         """
         self.session_id = secrets.token_hex(8)
         self.audio_format = audio_format
         self.sample_rate = audio_format.sample_rate
         self.frame_size = audio_format.channels * audio_format.bit_depth // 8
         # Sendspin delivers a 24-bit sample in 32 bits, the player takes it in 24
-        self._chunk_frame_size = (
-            audio_format.channels * 4 if audio_format.bit_depth == 24 else self.frame_size
-        )
+        self.input_depth = input_depth or audio_format.bit_depth
+        self._chunk_frame_size = audio_format.channels * (4 if self.input_depth == 24 else 2)
         # Players take the PCM format from the content type, which goes in the stream
         # request too.
         self.mime_type = (
@@ -274,21 +293,24 @@ class BridgeSession:
             f";channels={audio_format.channels}"
         )
         self._encoder: FlacEncoder | None = None
-        self._header = b""
-        preroll_frames = self.frames(PREROLL_US)
+        self.hardware = hardware
+        preroll_frames = self.frames(HARDWARE_PREROLL_US if hardware else PREROLL_US)
         # the most frames the writer prepares at a time
         self.max_block = self.frames(MAX_BLOCK_US)
         if audio_format.content_type == ContentType.FLAC:
             self.max_block = min(self.max_block, MAX_FLAC_BLOCKS * BLOCK_FRAMES)
             # the encoder takes the samples as Sendspin delivers them
-            self.frame_size = self._chunk_frame_size
+            self.frame_size = audio_format.channels * (4 if audio_format.bit_depth == 24 else 2)
             self.mime_type = "audio/flac"
             self._encoder = FlacEncoder(
-                audio_format.sample_rate, audio_format.bit_depth, audio_format.channels
+                audio_format.sample_rate,
+                audio_format.bit_depth,
+                audio_format.channels,
+                compact=hardware,
             )
-            self._header = self._encoder.header
             # the player holds the preroll, and has to decode that much of it
             preroll_frames += self._encoder.silence_held
+        self._header = self._encoder.header if self._encoder else b""
         self.preroll = bytes(preroll_frames * self.frame_size)
         self.chunks: deque[AudioChunk] = deque()
         self.pending_us = 0
@@ -401,6 +423,10 @@ class BridgeSession:
                 self._head_taken = first + count
         pcm = b"".join(parts)
         # only what goes to the player now: a late joiner is handed half a minute at once
+        if self.input_depth == 24 and self.audio_format.bit_depth == 16:
+            # Sendspin's little-endian 24-in-32 samples are left aligned. Keep
+            # the upper word, preserving frame counts and all chunk timestamps.
+            return memoryview(pcm).cast("h")[1::2].tobytes()
         return _pack_24_bit(pcm) if size != self.frame_size else pcm
 
     def encode(self, pcm: bytes) -> bytes:
@@ -610,7 +636,7 @@ class SendspinSqueezeliteBridge:
                 manufacturer=self.protocol.device_info.manufacturer,
             ),
             player_support=ClientHelloPlayerSupport(
-                supported_formats=_supported_formats(self.protocol),
+                supported_formats=_supported_formats(self.protocol, hardware=self._legacy_hardware),
                 buffer_capacity=1_000,
                 # no mute: muting a slimproto player switches its output off, which
                 # stops its playback
@@ -658,8 +684,10 @@ class SendspinSqueezeliteBridge:
             # its default format, until Sendspin prefers another one for a session
             self._bridge_role.set_preferred_format(None)
             self._bridge_role.set_timing(
-                required_lead_time_ms=BRIDGE_REQUIRED_LEAD_MS,
-                min_buffer_ms=BRIDGE_MIN_BUFFER_MS,
+                required_lead_time_ms=HARDWARE_LEAD_MS
+                if self._legacy_hardware
+                else BRIDGE_REQUIRED_LEAD_MS,
+                min_buffer_ms=HARDWARE_LEAD_MS if self._legacy_hardware else BRIDGE_MIN_BUFFER_MS,
             )
         self.protocol.sendspin_bridge = self
 
@@ -791,7 +819,9 @@ class SendspinSqueezeliteBridge:
                 self._decide_start(session)
         elif event.type == SlimEventType.PLAYER_OUTPUT_UNDERRUN:
             if (loop := session.loop) is not None:
-                self._recover(session, f"it ran out of audio ({self._supply(session, loop)})")
+                self._recover(
+                    session, f"it ran out of audio ({self._supply(session, loop)})", underrun=True
+                )
         elif session.stream_requested:
             self._follow_player(session)
 
@@ -833,6 +863,16 @@ class SendspinSqueezeliteBridge:
         return resp
 
     @property
+    def _legacy_hardware(self) -> bool:
+        """Return whether the client uses Squeezebox firmware and hardware buffers."""
+        return self._client.device_type in ("boom", "squeezebox2") or self._client.device_model in (
+            "Squeezebox Radio",
+            "Squeezebox Touch",
+            "baby",
+            "fab4",
+        )
+
+    @property
     def _client(self) -> SlimClient:
         """Return the slimproto client of the player."""
         return self.protocol.client
@@ -853,6 +893,8 @@ class SendspinSqueezeliteBridge:
         # Each Sendspin stream gets its own recovery budget: a failure on the previous
         # one says nothing about the player on this one.
         self._quick_failures = 0
+        if self._legacy_hardware:
+            self._flac_failed = False
         # Joining a session by any means supersedes a pending re-join.
         self._cancel_rejoin()
         self._begin_session()
@@ -932,6 +974,8 @@ class SendspinSqueezeliteBridge:
         self,
         chunks: deque[AudioChunk] | None = None,
         audio_format: AudioFormat | None = None,
+        *,
+        input_depth: int | None = None,
     ) -> None:
         """
         Begin a new session, which replaces the current one.
@@ -940,6 +984,7 @@ class SendspinSqueezeliteBridge:
             session that carries on with the same stream.
         :param audio_format: The format of that stream. A new stream comes in the format
             the role of the bridge asks Sendspin for, as the codec the player is set to.
+        :param input_depth: Original depth of buffered and future Sendspin chunks.
         """
         if (old := self._session) is not None:
             # no stop for the player: the stream request of the new session flushes it
@@ -950,7 +995,8 @@ class SendspinSqueezeliteBridge:
                 self.protocol.display_name,
             )
             return
-        if self._clock.now_us() - self._clock_sampled_us > CLOCK_MAX_AGE_US:
+        max_age = HARDWARE_CLOCK_MAX_AGE_US if self._legacy_hardware else CLOCK_MAX_AGE_US
+        if self._clock.now_us() - self._clock_sampled_us > max_age:
             self._player_clock = PlayerClock()
         sync_adjust = self.protocol.config.get_value(CONF_SYNC_ADJUST, 0)
         # A positive sync adjust plays earlier: it is the time the player takes to make
@@ -958,10 +1004,12 @@ class SendspinSqueezeliteBridge:
         shift_us = -sync_adjust * 1000 if isinstance(sync_adjust, int) else 0
         if audio_format is None:
             audio_format = self._role_format()
-        self._session = session = BridgeSession(audio_format, shift_us, chunks)
+        self._session = session = BridgeSession(
+            audio_format, shift_us, chunks, hardware=self._legacy_hardware, input_depth=input_depth
+        )
         if self._player_clock.to_jiffies(self._clock.now_us()) is not None:
             session.clock_mapped.set()
-        self.logger.debug(
+        self.logger.info(
             "Sendspin stream on %s is %d Hz / %d bit, sent as %s",
             self.protocol.display_name,
             audio_format.sample_rate,
@@ -1034,7 +1082,10 @@ class SendspinSqueezeliteBridge:
         sample_rate = requirements.sample_rate if requirements else BRIDGE_SAMPLE_RATE
         bit_depth = requirements.bit_depth if requirements else BRIDGE_BIT_DEPTH
         flac = (
-            self.protocol.output_codec == ContentType.FLAC
+            (
+                self.protocol.output_codec == ContentType.FLAC
+                or (self._legacy_hardware and self.protocol.output_codec.is_lossless())
+            )
             and "flc" in self._client.supported_codecs
             and not self._flac_failed
         )
@@ -1066,7 +1117,7 @@ class SendspinSqueezeliteBridge:
                 send_flush=True,
                 autostart=False,
                 stream_threshold=STREAM_THRESHOLD_KB,
-                output_threshold=OUTPUT_THRESHOLD,
+                output_threshold=5 if session.hardware else OUTPUT_THRESHOLD,
             )
             if (current := self._now_playing()) != now_playing:
                 # the group moved on while the request went out, which that update missed
@@ -1081,6 +1132,16 @@ class SendspinSqueezeliteBridge:
             await self._client.unpause_at(jiffies)
             session.started = True
         except TimeoutError:
+            if session.hardware:
+                self.logger.warning(
+                    "%s startup timeout: HTTP requested=%s, preroll sent=%s, buffer ready=%s, audio available=%s, clock mapped=%s",
+                    self.protocol.display_name,
+                    session.claimed,
+                    session.preroll_sent,
+                    session.buffer_ready,
+                    session.first_audible_us is not None,
+                    session.clock_mapped.is_set(),
+                )
             self._recover(session, "it did not get ready to play")
         except Exception as err:  # noqa: BLE001 - any failure recovers the player
             self.logger.warning(
@@ -1125,8 +1186,11 @@ class SendspinSqueezeliteBridge:
             return
         offset_us = self.provider.bridge_manager.get_start_offset_us(self.protocol.protocol_id)
         # the lead-in plays first: silence up to the instant of the first chunk
-        wanted_us = session.first_audible_us - LEAD_IN_US
-        start_us = max(wanted_us, now_us + MIN_START_AHEAD_US + offset_us)
+        wanted_us = session.first_audible_us - (
+            HARDWARE_LEAD_IN_US if session.hardware else LEAD_IN_US
+        )
+        ahead_us = HARDWARE_START_AHEAD_US if session.hardware else MIN_START_AHEAD_US
+        start_us = max(wanted_us, now_us + ahead_us + offset_us)
         session.start_us = start_us
         # the player starts a little later than it is told to, which was learned before
         session.command_us = start_us - offset_us
@@ -1143,7 +1207,7 @@ class SendspinSqueezeliteBridge:
         # the preroll went out before the timeline was known: it holds frame 0 and on
         session.loop.process(session.preroll)
         session.start_decided.set()
-        self.logger.debug(
+        self.logger.info(
             "Sendspin stream on %s starts in %.0f ms, %.0f ms ahead of its audio",
             self.protocol.display_name,
             (start_us - now_us) / 1000,
@@ -1167,6 +1231,10 @@ class SendspinSqueezeliteBridge:
         decodable = cursor - session.frames_held
         max_frames = session.max_block
         lead_us = STREAM_LEAD_US if loop.on_timeline else START_LEAD_US
+        if session.hardware:
+            # Avoid filling the network path with a six-second burst. The
+            # players share that path with time-sensitive control replies.
+            lead_us = HARDWARE_STREAM_LEAD_US
         # counted from the timeline, not from what went out before: after a write the
         # player kept waiting, the stream is back at its lead in blocks of this size
         if (frames := min(played + session.frames(lead_us) - decodable, max_frames)) <= 0:
@@ -1317,12 +1385,13 @@ class SendspinSqueezeliteBridge:
 
     async def _poll_status(self, session: BridgeSession) -> None:
         """Ask the player for its status for as long as a session lasts."""
+        limit = HARDWARE_PENDING_STATUS if session.hardware else MAX_PENDING_STATUS
         while not session.ended:
             self._status_token = (self._status_token + 1) % STATUS_TOKEN_BIT
             token = STATUS_TOKEN_BIT | self._status_token
             now_us = self._clock.now_us()
             self._pending_status[token] = now_us
-            while len(self._pending_status) > MAX_PENDING_STATUS:
+            while len(self._pending_status) > limit:
                 del self._pending_status[next(iter(self._pending_status))]
             await self._client.request_status(token)
             await asyncio.sleep(self._poll_interval(session, now_us))
@@ -1402,7 +1471,7 @@ class SendspinSqueezeliteBridge:
         self._reports += 1
         if self._reports % 40 == 0 and (error_ms := loop.error_ms) is not None:
             self.logger.log(
-                VERBOSE_LOG_LEVEL,
+                TIMING_LOG_LEVEL,
                 "%s is %+.2f ms off its timeline (correcting %+.0f ppm, drift %+.1f ppm, "
                 "clock drift %+.1f ppm)",
                 self.protocol.display_name,
@@ -1461,14 +1530,16 @@ class SendspinSqueezeliteBridge:
                 "Failed to handle the pause of %s: %s", self.protocol.display_name, err
             )
 
-    def _recover(self, session: BridgeSession, reason: str) -> None:
+    def _recover(self, session: BridgeSession, reason: str, *, underrun: bool = False) -> None:
         """
         Restart a session that failed, unless the player keeps failing before it plays.
 
-        A FLAC stream that failed before it played ``MIN_PLAYED_US`` is restarted as PCM.
+        On hardware buffer starvation, retry in 16-bit FLAC for this stream only.
+        On a suspected decoder failure, retry in PCM.
 
         :param session: The session that failed.
         :param reason: What the player did, for the log.
+        :param underrun: The player reported an empty output buffer.
         """
         if session is not self._session or session.ended:
             return
@@ -1478,7 +1549,16 @@ class SendspinSqueezeliteBridge:
         played_s = played_us / 1_000_000
         min_played_s = MIN_PLAYED_US / 1_000_000
         audio_format = session.audio_format
-        if quick and audio_format.content_type == ContentType.FLAC:
+        # A missed clock deadline or slow HTTP request is not evidence of a
+        # decoder failure. Retrying as PCM would increase traffic on that link.
+        if session.hardware and audio_format.content_type == ContentType.FLAC:
+            if underrun and audio_format.bit_depth == 24:
+                audio_format = replace(audio_format, bit_depth=16)
+                self.logger.warning(
+                    "%s: retrying only this Sendspin stream as 16-bit FLAC after an underrun",
+                    self.protocol.display_name,
+                )
+        elif quick and audio_format.content_type == ContentType.FLAC:
             # the decoder of the player may be what kept it from playing: PCM needs none
             self._flac_failed = True
             audio_format = replace(
@@ -1518,7 +1598,9 @@ class SendspinSqueezeliteBridge:
             count,
             reason,
         )
-        self._begin_session(session.unplayed(self._clock.now_us()), audio_format)
+        self._begin_session(
+            session.unplayed(self._clock.now_us()), audio_format, input_depth=session.input_depth
+        )
 
     async def _leave_sendspin_session(self, *, rejoin: bool = True) -> None:
         """
@@ -1826,7 +1908,9 @@ class SendspinBridgeManager(SendspinBridgeManagerBase[SendspinSqueezeliteBridge]
         super()._on_player_state_updated(updated_player, changed_values)
 
 
-def _supported_formats(protocol: SqueezelitePlayer) -> list[SupportedAudioFormat]:
+def _supported_formats(
+    protocol: SqueezelitePlayer, *, hardware: bool = False
+) -> list[SupportedAudioFormat]:
     """
     Return the PCM formats of a player, for the hello of its bridge client.
 
@@ -1834,8 +1918,17 @@ def _supported_formats(protocol: SqueezelitePlayer) -> list[SupportedAudioFormat
     rate where the player plays it, at its highest bit depth.
 
     :param protocol: The squeezelite player the bridge is for.
+    :param hardware: Apply any site-specific limits for legacy Sendspin bridges.
     """
     formats = protocol.get_supported_sample_rates() or [(BRIDGE_SAMPLE_RATE, BRIDGE_BIT_DEPTH)]
+    if hardware:
+        # Only constrain the bridge hello, never the native player's formats.
+        limited = os.getenv("SLIMPROTO_SENDSPIN_16BIT_RATES", "").split(",")
+        formats = [
+            (rate, depth)
+            for rate, depth in formats
+            if not (depth > 16 and str(rate) in limited and (rate, 16) in formats)
+        ]
     return [
         SupportedAudioFormat(
             codec=AudioCodec.PCM,
