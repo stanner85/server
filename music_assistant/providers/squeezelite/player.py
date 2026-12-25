@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
@@ -38,7 +39,7 @@ from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
-from . import browseuser, haextras  # HA-EXTRAS
+from . import browseuser, haextras, vfd_fonts  # HA-EXTRAS
 from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
     COMMUNITY_FIRMWARE_FIRST_MAJOR,
@@ -829,6 +830,13 @@ class SqueezelitePlayer(PlayerProtocol):
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
+        if (
+            self._has_vfd
+            and display_enabled
+            and "SLIMPROTO_FONT_DIR" not in os.environ
+            and self.client.display_control.font_dir is None
+        ):
+            self.mass.create_task(vfd_fonts.prepare(self.mass, self.client))
 
     def _store_volume(self) -> None:
         """Keep the current volume in the protocol config so it survives a reconnect."""
