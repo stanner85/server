@@ -6,14 +6,14 @@ Music Assistant
 > SlimProto client (JiveLite/piCorePlayer, or a real Squeezebox) browse the MA library directly
 > and stay in sync with queue/playback changes, instead of only playing whatever MA pushes to it.
 > It's a fork branch for other MA developers to read and build on, not an upstream release. Its
-> `aioslimproto` requirement is pinned to the
-> [`ma-squeezelite-browse` branch of lawrence-jeff/aioslimproto](https://github.com/lawrence-jeff/aioslimproto/tree/ma-squeezelite-browse)
-> (see `music_assistant/providers/squeezelite/manifest.json`), which this depends on and won't
-> work against released `aioslimproto`. See
-> [lawrence-jeff/MA-SqueezeliteBrowse](https://github.com/lawrence-jeff/MA-SqueezeliteBrowse) for
-> the full project and the `reinject.sh` workflow used to test against a live container. Pieces of
-> this are also up as separate PRs against upstream `music-assistant/server` and
-> `music-assistant/aioslimproto` - see that repo's README for current status.
+> `aioslimproto` requirement is pinned to a tested revision of
+> [Kezzsim/aioslimproto](https://github.com/Kezzsim/aioslimproto/tree/ma-squeezelite-browse)
+> in the Squeezelite manifest and `requirements_all.txt`. This fork builds on
+> [Jeff Lawrence's work](https://github.com/lawrence-jeff/MA-SqueezeliteBrowse) and adds
+> Boom/Classic VFD navigation and legacy Sendspin buffering. Use the developer image with
+> `SERVER_REPO: "Kezzsim/server@dev-squeezelite-browse"`. See the
+> [deployment and checkpoint notes](https://github.com/Kezzsim/MA-SqueezeliteBrowse/blob/main/docs/masqueeze.md)
+> for font downloads, timezone, group quality, known limitations and rollback.
 >
 > Everything below this point is upstream's own README, unmodified.
 
