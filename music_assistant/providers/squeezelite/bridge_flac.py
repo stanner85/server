@@ -44,7 +44,9 @@ _VERBATIM = b"\x02"
 class FlacEncoder:
     """Turns the PCM of one stream into a FLAC stream, block by block."""
 
-    def __init__(self, sample_rate: int, bit_depth: int, channels: int) -> None:
+    def __init__(
+        self, sample_rate: int, bit_depth: int, channels: int, *, compact: bool = False
+    ) -> None:
         """
         Initialize the encoder of a new stream.
 
@@ -52,6 +54,7 @@ class FlacEncoder:
         :param bit_depth: Bit depth of the audio: 16 for samples of 2 bytes, 24 for samples
             of 4 bytes with the lowest byte unused.
         :param channels: Number of channels of the PCM.
+        :param compact: Space out verbatim frames on bandwidth-limited Squeezeboxes.
         """
         self._format = "s16" if bit_depth == 16 else "s32"
         self._layout = "stereo" if channels == 2 else "mono"
@@ -63,6 +66,11 @@ class FlacEncoder:
         self._block_size = BLOCK_FRAMES * channels * self._sample_size
         # the smallest frame that goes out as the encoder made it
         self._min_frame_size = BLOCK_FRAMES * channels * self._sample_bytes * MIN_FRAME_PART
+        # At 24-bit stereo, expanding every silent frame costs 2.1 Mbps even
+        # before the song starts. Keep enough bytes for decoder lookahead by
+        # bounding the number of consecutive tiny frames instead.
+        self._spacing = 4 if compact else 1
+        self._tiny_frames = 0
         self._context = av.CodecContext.create("flac", "w")
         self._context.sample_rate = sample_rate
         self._context.format = self._format
@@ -88,7 +96,7 @@ class FlacEncoder:
         # the smallest a frame of silence is: its header, its subframes and its checksum
         frame_size = 6 + len(self._silent_subframes) + 2
         # the frames that many bytes hold, and what waits for the rest of its block
-        return BLOCK_FRAMES * (HELD_BACK_BYTES // frame_size + 1)
+        return BLOCK_FRAMES * (HELD_BACK_BYTES // frame_size + 1) * self._spacing
 
     @property
     def frames_held(self) -> int:
@@ -151,7 +159,12 @@ class FlacEncoder:
         self._blocks += 1
         data = bytes(packet)
         if len(data) < self._min_frame_size:
-            data = self._plain_frame(data, block)
+            self._tiny_frames += 1
+            if self._tiny_frames >= self._spacing:
+                data = self._plain_frame(data, block)
+                self._tiny_frames = 0
+        else:
+            self._tiny_frames = 0
         held = self._held
         held.append(len(data))
         self._held_bytes += len(data)

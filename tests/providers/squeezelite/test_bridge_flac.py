@@ -107,6 +107,22 @@ def test_a_stream_decodes_to_the_pcm_it_was_made_of(sample_rate: int, bit_depth:
     assert decoded == pcm
 
 
+@pytest.mark.parametrize("bit_depth", [16, 24])
+def test_compact_preroll_is_lossless_and_bounded(bit_depth: int) -> None:
+    """Hardware preroll stays decodable without expanding every block of silence."""
+    encoder = FlacEncoder(44100, bit_depth, 2, compact=True)
+    block = bytes(BLOCK_FRAMES * (4 if bit_depth == 16 else 8))
+    stream = bytearray(encoder.header)
+    for _ in range(80):
+        stream.extend(encoder.encode(block))
+        assert encoder.frames_held <= encoder.silence_held
+    assert 33_192 < len(stream) < len(block) * 30
+    music = _noise(7 * BLOCK_FRAMES + 25, bit_depth)
+    stream.extend(encoder.encode(music))
+    stream.extend(encoder.flush())
+    assert decode_flac(bytes(stream)) == (block * 80 + music, 44100, bit_depth)
+
+
 def test_a_frame_goes_out_as_soon_as_its_block_is_complete() -> None:
     """No more than a block of audio waits in the encoder."""
     encoder = FlacEncoder(44100, 16, 2)
