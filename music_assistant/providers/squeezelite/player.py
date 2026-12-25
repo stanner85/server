@@ -285,7 +285,7 @@ class SqueezelitePlayer(PlayerProtocol):
             if self._has_vfd
             else CONF_ENTRY_TRACK_SELECT,
             self._display_entry(),
-            CONF_ENTRY_VISUALIZATION,
+            self._visualization_entry(),
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
             await browseuser.config_entry(self.mass, self.protocol_id),
         ]
@@ -815,6 +815,14 @@ class SqueezelitePlayer(PlayerProtocol):
             return replace(CONF_ENTRY_DISPLAY, default_value=True)
         return CONF_ENTRY_DISPLAY
 
+    def _visualization_entry(self) -> ConfigEntry:
+        """Use LMS mode 5 on the Classic and preserve the defaults of other clients."""
+        if self.client.device_type == "squeezebox2":
+            return replace(
+                CONF_ENTRY_VISUALIZATION, default_value=SlimVisualisationType.VU_METER_DIGITAL.value
+            )
+        return CONF_ENTRY_VISUALIZATION
+
     async def _set_display(self) -> None:
         """Set the display config for a player."""
         display_enabled = self.mass.config.get_protocol_value(
@@ -825,7 +833,7 @@ class SqueezelitePlayer(PlayerProtocol):
         visualization = self.mass.config.get_protocol_value(
             self.protocol_id,
             CONF_ENTRY_VISUALIZATION.key,
-            CONF_ENTRY_VISUALIZATION.default_value,
+            self._visualization_entry().default_value,
         )
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled

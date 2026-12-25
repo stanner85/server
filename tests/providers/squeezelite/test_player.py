@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
+from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent, VisualisationType
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
 from aioslimproto.models import Preset as SlimPreset
@@ -726,6 +726,39 @@ def test_the_settings_entries_of_a_player_can_be_serialized(entry: ConfigEntry) 
     entry.to_dict()
     if entry.options:
         assert entry.default_value in {option.value for option in entry.options}
+
+
+@pytest.mark.parametrize(
+    ("device", "enabled", "visual"),
+    [
+        ("squeezebox2", True, VisualisationType.VU_METER_DIGITAL),
+        ("boom", True, VisualisationType.NONE),
+        ("controller", False, VisualisationType.NONE),
+    ],
+)
+async def test_display_defaults_match_settings_and_honor_overrides(
+    device: str, enabled: bool, visual: VisualisationType
+) -> None:
+    """A clean player and the config form must choose the same display mode."""
+    provider = MagicMock(instance_id="squeezelite")
+    provider.mass.config.get_base_protocol_config.return_value = MagicMock()
+    client = MagicMock(device_type=device, device_model=device, max_sample_rate=48000)
+    client.configure_display = AsyncMock()
+    player = SqueezelitePlayer(provider, "test", client)
+    settings: dict[str, str | bool] = {}
+    provider.mass.config.get_protocol_value.side_effect = lambda _id, key, default: settings.get(
+        key, default
+    )
+    assert player._display_entry().default_value == enabled
+    assert player._visualization_entry().default_value == visual.value
+    await player._set_display()
+    client.configure_display.assert_awaited_with(visualisation=visual, disabled=not enabled)
+    settings[CONF_ENTRY_DISPLAY.key] = False
+    settings[CONF_ENTRY_VISUALIZATION.key] = "none"
+    await player._set_display()
+    client.configure_display.assert_awaited_with(
+        visualisation=VisualisationType.NONE, disabled=True
+    )
 
 
 @pytest.mark.parametrize(

@@ -293,6 +293,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 return  # should not happen, but guard anyways
             if not self.mass.players.wants_protocol(event.player_id):
                 return
+            if slimclient.device_type == "squeezebox2":
+                slimclient.display_position = self._lookup_elapsed
             player = SqueezelitePlayer(self, event.player_id, slimclient)
             self.mass.create_task(player.setup())
             return
