@@ -159,6 +159,8 @@ HARDWARE_PREROLL_US = 750_000
 HARDWARE_START_AHEAD_US = 1_200_000
 HARDWARE_LEAD_IN_US = 2_500_000
 HARDWARE_STREAM_LEAD_US = 2_500_000
+HARDWARE_STEADY_LEAD_US = 5_000_000
+HARDWARE_WRITE_INTERVAL = 0.100
 TIMING_LOG_LEVEL = logging.INFO if os.getenv("SLIMPROTO_LOG_TIMING") == "1" else VERBOSE_LOG_LEVEL
 
 # The player is asked for its status this often (seconds) during a session. Faster while
@@ -851,7 +853,15 @@ class SendspinSqueezeliteBridge:
             while not session.ended:
                 if (block := self._next_block(session)) and (data := session.encode(block)):
                     await self._write(session, resp, data)
-                await asyncio.sleep(WRITE_INTERVAL)
+                # Once buffered, coalesce several small FLAC frames per HTTP
+                # write. Keep fast writes during startup and when catching up.
+                interval = WRITE_INTERVAL
+                if session.hardware and not session.aligning and session.loop is not None:
+                    decodable = session.loop.frames_consumed - session.frames_held
+                    due = session.frames(self._clock.now_us() - session.start_us)
+                    if decodable - due >= session.frames(HARDWARE_STREAM_LEAD_US - 100_000):
+                        interval = HARDWARE_WRITE_INTERVAL
+                await asyncio.sleep(interval)
             if data := session.flush():
                 await self._write(session, resp, data)
         except ConnectionError:
@@ -1232,9 +1242,9 @@ class SendspinSqueezeliteBridge:
         max_frames = session.max_block
         lead_us = STREAM_LEAD_US if loop.on_timeline else START_LEAD_US
         if session.hardware:
-            # Avoid filling the network path with a six-second burst. The
-            # players share that path with time-sensitive control replies.
-            lead_us = HARDWARE_STREAM_LEAD_US
+            # Keep initial clock corrections close to the play head. Only
+            # build up the extra reserve once the device is in sync.
+            lead_us = HARDWARE_STEADY_LEAD_US if loop.on_timeline else HARDWARE_STREAM_LEAD_US
         # counted from the timeline, not from what went out before: after a write the
         # player kept waiting, the stream is back at its lead in blocks of this size
         if (frames := min(played + session.frames(lead_us) - decodable, max_frames)) <= 0:
@@ -1923,7 +1933,7 @@ def _supported_formats(
     formats = protocol.get_supported_sample_rates() or [(BRIDGE_SAMPLE_RATE, BRIDGE_BIT_DEPTH)]
     if hardware:
         # Only constrain the bridge hello, never the native player's formats.
-        limited = os.getenv("SLIMPROTO_SENDSPIN_16BIT_RATES", "").split(",")
+        limited = os.getenv("SLIMPROTO_SENDSPIN_16BIT_RATES", "48000").split(",")
         formats = [
             (rate, depth)
             for rate, depth in formats

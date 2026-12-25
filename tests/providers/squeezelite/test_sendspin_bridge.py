@@ -1475,12 +1475,14 @@ async def test_the_hello_lists_the_formats_of_the_player(
     assert (requirements.sample_rate, requirements.bit_depth) == listed[0]
 
 
+@pytest.mark.parametrize("model", ["boom", "squeezebox2", "Squeezebox Radio"])
 async def test_legacy_rate_limit_only_changes_bridge_hello(
-    rig: _Rig, monkeypatch: pytest.MonkeyPatch
+    rig: _Rig, monkeypatch: pytest.MonkeyPatch, model: str
 ) -> None:
-    """A local Sendspin limit leaves native playback and other rates alone."""
-    monkeypatch.setenv("SLIMPROTO_SENDSPIN_16BIT_RATES", "48000")
-    rig.client.device_type = "boom"
+    """Legacy defaults limit 48 kHz only on the bridge, without an environment override."""
+    monkeypatch.delenv("SLIMPROTO_SENDSPIN_16BIT_RATES", raising=False)
+    rig.client.device_type = "controller" if model == "Squeezebox Radio" else model
+    rig.client.device_model = model
     formats = [(44100, 24), (44100, 16), (48000, 24), (48000, 16)]
     rig.protocol.get_supported_sample_rates.return_value = formats
     await rig.bridge.start()

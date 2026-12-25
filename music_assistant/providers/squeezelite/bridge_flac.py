@@ -66,11 +66,11 @@ class FlacEncoder:
         self._block_size = BLOCK_FRAMES * channels * self._sample_size
         # the smallest frame that goes out as the encoder made it
         self._min_frame_size = BLOCK_FRAMES * channels * self._sample_bytes * MIN_FRAME_PART
-        # At 24-bit stereo, expanding every silent frame costs 2.1 Mbps even
-        # before the song starts. Keep enough bytes for decoder lookahead by
-        # bounding the number of consecutive tiny frames instead.
-        self._spacing = 4 if compact else 1
-        self._tiny_frames = 0
+        # Keep roughly one second of decoder lookahead even in silence. Count
+        # compressed bytes toward that floor: a quiet song can already supply
+        # most of them without adding a full verbatim frame every fourth block.
+        self._spacing = (7 if bit_depth == 24 else 5) if compact else 1
+        self._credit = 0
         self._context = av.CodecContext.create("flac", "w")
         self._context.sample_rate = sample_rate
         self._context.format = self._format
@@ -158,13 +158,15 @@ class FlacEncoder:
         (packet,) = self._context.encode(self._frame(block))
         self._blocks += 1
         data = bytes(packet)
-        if len(data) < self._min_frame_size:
-            self._tiny_frames += 1
-            if self._tiny_frames >= self._spacing:
+        if self._spacing > 1:
+            full_size = len(self._silent_subframes) + 8
+            if self._credit + len(data) * self._spacing < full_size:
                 data = self._plain_frame(data, block)
-                self._tiny_frames = 0
-        else:
-            self._tiny_frames = 0
+            self._credit = (
+                min(full_size * self._spacing, self._credit + len(data) * self._spacing) - full_size
+            )
+        elif len(data) < self._min_frame_size:
+            data = self._plain_frame(data, block)
         held = self._held
         held.append(len(data))
         self._held_bytes += len(data)
