@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import time
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
@@ -21,6 +23,7 @@ from music_assistant_models.enums import (
     PlayerFeature,
     ProtocolRole,
     RepeatMode,
+    SleepTimerMode,
 )
 from music_assistant_models.errors import MusicAssistantError
 from music_assistant_models.media_items import MediaItemImage
@@ -41,8 +44,13 @@ from music_assistant.models.player_state import POSITION_JUMP_THRESHOLD
 from music_assistant.models.troubleshoot import PROBLEM_OUT_OF_SYNC, TroubleshootProblem
 from music_assistant.providers.sendspin.bridge_manager import evaluate_bridge_of
 
+from . import browseuser, haextras, vfd_fonts  # HA-EXTRAS
+from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
+    COMMUNITY_FIRMWARE_FIRST_MAJOR,
+    COMMUNITY_FIRMWARE_MODELS,
     CONF_ENTRY_DISPLAY,
+    CONF_ENTRY_TRACK_SELECT,
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_MUTED,
     CONF_STORED_POWER,
@@ -53,8 +61,11 @@ from .constants import (
     REPEATMODE_BY_LMS_VALUE,
     REPEATMODE_MAP,
     SAMPLE_RATES,
+    SIX_PRESET_MODELS,
     STATE_MAP,
+    TRACK_SELECT_PLAY,
 )
+from .vfd import VFDMenu
 
 if TYPE_CHECKING:
     from aioslimproto.client import SlimClient
@@ -68,6 +79,17 @@ if TYPE_CHECKING:
 # Device models of the LMS bridge tools that expose AirPlay/Chromecast/UPnP devices as
 # squeezelite players.
 BRIDGE_TOOL_MODELS = ("raopbridge", "castbridge", "upnpbridge")
+
+# icon_id prefix per media type, as the server's icon route expects (see
+# browselibrary._fetch_real_item_art); albums use the bare id.
+PRESET_ICON_PREFIX = {
+    MediaType.PLAYLIST: "playlist-",
+    MediaType.RADIO: "radio-",
+    MediaType.PODCAST: "podcast-",
+    MediaType.AUDIOBOOK: "audiobook-",
+    MediaType.ARTIST: "artist-",
+    MediaType.ALBUM: "",
+}
 
 PROTOCOL_ONLY_MODELS = (
     # Device models where slimproto is only a secondary protocol on a device with
@@ -99,6 +121,8 @@ class SqueezelitePlayer(PlayerProtocol):
     sendspin_bridge: SendspinSqueezeliteBridge | None = None
     # set once the player is set up: a state reported before that is not saved
     _power_tracking: bool = False
+    _vfd_menu: VFDMenu | None = None
+    _has_vfd = False
     # set once the saved mute has been restored: the mute a player starts with is not a choice made
     # by the user, so it is not saved
     _mute_tracking: bool = False
@@ -112,6 +136,7 @@ class SqueezelitePlayer(PlayerProtocol):
         """Initialize the Squeezelite Player."""
         super().__init__(provider, protocol_id)
         self.client = client
+        self._has_vfd = client.device_type in ("boom", "squeezebox2")
         self._provider: SqueezelitePlayerProvider = provider
         # Set static player attributes
         self._attr_supported_features = {
@@ -144,9 +169,11 @@ class SqueezelitePlayer(PlayerProtocol):
         """
         Return the playback quality level to use when the user picked none.
 
-        Compressed (MP3) for a player on Logitech firmware, lossless compressed (FLAC) for any
-        other.
+        Compressed (MP3) for a player on Logitech firmware, lossless compressed (FLAC) for a
+        Boom or Squeezebox 2 and any other.
         """
+        if self._has_vfd:
+            return PlaybackQuality.LOSSLESS_COMPRESSED
         if self.client.device_type in LOGITECH_FIRMWARE_DEVICE_TYPES:
             return PlaybackQuality.COMPRESSED
         return PlaybackQuality.LOSSLESS_COMPRESSED
@@ -276,6 +303,22 @@ class SqueezelitePlayer(PlayerProtocol):
         # here on a change is kept for the next connect
         self._power_tracking = PlayerFeature.POWER in self.supported_features
 
+    @property
+    def preset_count(self) -> int:
+        """Return how many presets the device has: six on a Squeezebox Radio or Boom, else ten."""
+        model = (getattr(self.client, "_capabilities", None) or {}).get("Model")
+        return 6 if {model, self.client.device_type} & SIX_PRESET_MODELS else 10
+
+    async def set_preset(self, slot: int, uri: str) -> None:
+        """
+        Store an item as one of the player's presets and hand the presets to the device.
+
+        :param slot: The number of the preset, from 1.
+        :param uri: The uri of the item.
+        """
+        self.mass.config.set_protocol_value(self.protocol_id, f"preset_{slot}", uri)
+        await self._set_preset_items()
+
     async def get_config_entries(self) -> list[ConfigEntry]:
         """Return all (provider/player specific) Config Entries for the player."""
         base_entries = await super().get_config_entries()
@@ -285,7 +328,13 @@ class SqueezelitePlayer(PlayerProtocol):
             presets.append(ConfigValueOption(playlist.uri, title=playlist.name))
         async for radio in self.mass.music.radio.iter_library_items(True):
             presets.append(ConfigValueOption(radio.uri, title=radio.name))
-        preset_count = 10
+        # a preset saved on the device (holding its preset button) can be any item, such as a
+        # track or an album: it is offered too, so the setting shows it instead of an empty choice
+        offered = {option.value for option in presets}
+        for preset in self.client.presets:
+            if preset.uri and preset.uri not in offered and "://" in preset.uri:
+                presets.append(ConfigValueOption(preset.uri, title=preset.text))
+                offered.add(preset.uri)
         preset_entries = [
             ConfigEntry(
                 key=f"preset_{index}",
@@ -296,14 +345,20 @@ class SqueezelitePlayer(PlayerProtocol):
                 category="presets",
                 required=False,
             )
-            for index in range(1, preset_count + 1)
+            for index in range(1, self._preset_setting_count() + 1)
         ]
         return [
             *base_entries,
+            *self._firmware_hint(),
             *preset_entries,
             CONF_ENTRY_SYNC_ADJUST,
-            CONF_ENTRY_DISPLAY,
-            CONF_ENTRY_VISUALIZATION,
+            replace(CONF_ENTRY_TRACK_SELECT, default_value=TRACK_SELECT_PLAY)
+            if self._has_vfd
+            else CONF_ENTRY_TRACK_SELECT,
+            self._display_entry(),
+            self._visualization_entry(),
+            haextras.CONFIG_ENTRY,  # HA-EXTRAS
+            await browseuser.config_entry(self.mass, self.protocol_id),
         ]
 
     async def get_troubleshoot_problems(self) -> list[TroubleshootProblem]:
@@ -596,6 +651,10 @@ class SqueezelitePlayer(PlayerProtocol):
         # event data is str, not dict
         # TODO: fix this in the aioslimproto lib
         event_data = cast("str", event.data)
+        if event_data.startswith("button ") and await self._navigate_vfd(
+            {"type": "cli", "key": event_data.removeprefix("button ").partition(" ")[0]}
+        ):
+            return
         if not (player_id := self._transport_command_player_id()) or not (
             queue := self.mass.player_queues.get_active_queue(player_id)
         ):
@@ -605,7 +664,8 @@ class SqueezelitePlayer(PlayerProtocol):
             preset_index = int(preset_id) - 1
             if len(self.client.presets) >= preset_index + 1:
                 preset = self.client.presets[preset_index]
-                await self.mass.player_queues.play_media(queue.queue_id, preset.uri)
+                if preset.uri:  # not a preset that is not set
+                    await self.mass.player_queues.play_media(queue.queue_id, preset.uri)
         elif event_data == "button repeat" or event_data.startswith("playlist repeat"):
             # a client such as a WiiM sends the mode it wants as its LMS number; a button,
             # or a request without a number, cycles through the modes
@@ -644,17 +704,67 @@ class SqueezelitePlayer(PlayerProtocol):
                 await self.mass.player_queues.seek(queue.queue_id, int(param))
         self.logger.log(VERBOSE_LOG_LEVEL, "CLI Event: %s", event_data)
 
+    async def _navigate_vfd(self, data: dict[str, int | str]) -> bool:
+        """Dispatch navigation on players with a server-rendered display."""
+        if not self._has_vfd or self.client.display_control.disabled:
+            return False
+        if self._vfd_menu is None or self._vfd_menu.client is not self.client:
+            self._vfd_menu = VFDMenu(self.client, self._provider.browse_handler)
+        return await self._vfd_menu.handle(data)
+
+    async def _cycle_sleep_timer(self) -> None:
+        """Cycle LMS sleep intervals, inserting the end of a playing track in order."""
+        if not self.player or not self.client.powered:
+            return
+        player_id = self.player.player_id
+        players = self.mass.players
+        try:
+            expires = players.get_sleep_timer(player_id)
+            current = max(0, round((expires - time.time()) / 60)) if expires else 0
+            remaining = 0.0
+            if self.client.current_media and self.player.playback_state == PlaybackState.PLAYING:
+                duration = self.client.current_media.metadata.get("duration") or 0
+                remaining = max(0, duration - self.client.elapsed_seconds)
+            at_end = self.player.sleep_timer_mode == SleepTimerMode.END_OF_ITEM
+            if at_end:
+                current = round(remaining / 60)
+            minutes = next((m for m in (15, 30, 45, 60, 90) if m > current), 0)
+            if (
+                not at_end
+                and remaining > current * 60
+                and (not minutes or round(remaining / 60) <= minutes)
+            ):
+                players.set_sleep_timer(player_id, mode=SleepTimerMode.END_OF_ITEM)
+                label = "End of track"
+            elif minutes:
+                players.set_sleep_timer(player_id, seconds=minutes * 60)
+                label = f"{minutes} minutes"
+            else:
+                players.clear_sleep_timer(player_id)
+                label = "Off"
+        except MusicAssistantError as err:
+            self.logger.warning("Failed to set sleep timer: %s", err)
+            label = "Unavailable"
+        if not self.client.display_control.disabled:
+            await self.client.show_menu("Sleep timer", label, duration=3)
+
     async def _handle_player_button_event(self, event: SlimEvent) -> None:
         """
         Handle a button or remote key of the device that aioslimproto passed on.
 
         aioslimproto passes play and pause on when the device can not act on them itself,
         such as on a stopped device: play starts playback on the player and pause toggles
-        it, which reaches the group that owns its playback. Other buttons are ignored.
+        it, which reaches the group that owns its playback. On VFD players an open menu
+        handles selection and playback of the highlighted item first.
 
         :param event: The button event of the device.
         """
+        if isinstance(event.data, dict) and await self._navigate_vfd(event.data):
+            return
         match event.data:
+            case {"type": "ir", "code": RemoteCode.SLEEP} if self._has_vfd:
+                await self._cycle_sleep_timer()
+                return
             case {"type": "butn", "button": ButtonCode.PLAY} | {
                 "type": "ir",
                 "code": RemoteCode.PLAY,
@@ -665,6 +775,28 @@ class SqueezelitePlayer(PlayerProtocol):
                 "code": RemoteCode.PAUSE,
             }:
                 command = self.mass.players.cmd_play_pause
+            case {"type": "butn", "button": ButtonCode.FORWARD} | {
+                "type": "ir",
+                "code": RemoteCode.FORWARD,
+            } if self._has_vfd:
+                command = self.mass.players.cmd_next_track
+            case {"type": "butn", "button": ButtonCode.REWIND} | {
+                "type": "ir",
+                "code": RemoteCode.REWIND,
+            } if self._has_vfd:
+                command = self.mass.players.cmd_previous_track
+            case {"type": "butn", "button": int(button)} if (
+                self._has_vfd and ButtonCode.PRESET_1 <= button <= ButtonCode.PRESET_6
+            ):
+                preset = button - ButtonCode.PRESET_1 + 1
+                await self._handle_player_cli_event(
+                    SlimEvent(
+                        type=SlimEventType.PLAYER_CLI_EVENT,
+                        player_id=self.protocol_id,
+                        data=f"button preset_{preset}.single",
+                    )
+                )
+                return
             case _:
                 return
         if not (player_id := self._transport_command_player_id()):
@@ -673,8 +805,26 @@ class SqueezelitePlayer(PlayerProtocol):
             await command(player_id)
         except MusicAssistantError as err:
             self.logger.warning(
-                "Failed to handle the play or pause button of %s: %s", self.display_name, err
+                "Failed to handle a transport button of %s: %s", self.display_name, err
             )
+
+    def _firmware_hint(self) -> list[ConfigEntry]:
+        """Return the note on the device's firmware: a Radio or Touch is pointed to the community firmware."""
+        capabilities = getattr(self.client, "_capabilities", None) or {}
+        if capabilities.get("Model") not in COMMUNITY_FIRMWARE_MODELS:
+            return []
+        version = str(capabilities.get("Firmware") or "")
+        major = version.split(".", 1)[0]
+        community = major.isdigit() and int(major) >= COMMUNITY_FIRMWARE_FIRST_MAJOR
+        key = "community_firmware_installed" if community else "community_firmware_recommended"
+        return [
+            ConfigEntry(
+                key=key,
+                type=ConfigEntryType.LABEL,
+                translation_params=[version or "?"],
+                required=False,
+            )
+        ]
 
     def _active_queue(self) -> PlayerQueue | None:
         """Return the queue the player plays and its buttons act on."""
@@ -720,25 +870,42 @@ class SqueezelitePlayer(PlayerProtocol):
         """Return whether the stream on the player is that of its Sendspin bridge."""
         return (bridge := self.sendspin_bridge) is not None and bridge.owns_stream
 
+    def _preset_setting_count(self) -> int:
+        """Return how many presets the settings show: those of the device, and any set above them."""
+        # a Radio or Boom had ten presets before it got six: one still set above the six stays in
+        # the settings, so that it can be cleared
+        set_slots = [
+            index
+            for index in range(self.preset_count + 1, 11)
+            if self.mass.config.get_protocol_value(self.protocol_id, f"preset_{index}")
+        ]
+        return max([self.preset_count, *set_slots])
+
     async def _set_preset_items(self) -> None:
         """Set the presets for a player."""
         preset_items: list[SlimPreset] = []
-        for preset_index in range(1, 11):
+        for preset_index in range(1, self.preset_count + 1):
             if preset_conf := self.mass.config.get_protocol_value(
                 self.protocol_id, f"preset_{preset_index}"
             ):
                 try:
                     preset_uri = cast("str", preset_conf)
                     media_item = await self.mass.music.get_item_by_uri(preset_uri)
+                    # A local identifier that the server's icon route resolves to art. The
+                    # client must never be handed a raw image URL (it asks the server for an
+                    # /imageproxy/ path that does not exist). Other kinds of item (a track, a
+                    # podcast episode) are identified like the rows of the browse lists.
+                    prefix = PRESET_ICON_PREFIX.get(media_item.media_type)
+                    art_ref = (
+                        f"{prefix}{media_item.item_id}"
+                        if prefix is not None
+                        else art_ref_for_item(media_item)
+                    )
                     preset_items.append(
                         SlimPreset(
                             uri=media_item.uri or preset_uri,
                             text=media_item.name,
-                            icon=(
-                                self.mass.metadata.get_image_url(media_item.image)
-                                if media_item.image
-                                else ""
-                            ),
+                            icon=cover_icon(art_ref) if art_ref else "",
                         )
                     )
                 except MusicAssistantError:
@@ -751,24 +918,49 @@ class SqueezelitePlayer(PlayerProtocol):
                         )
                     )
             else:
-                break
+                # a preset that is not set keeps its place (with no uri), so the presets after it
+                # stay on their own buttons
+                preset_items.append(SlimPreset(uri="", text="", icon=""))
+        while preset_items and not preset_items[-1].uri:
+            preset_items.pop()
         self.client.presets = preset_items
+
+    def _display_entry(self) -> ConfigEntry:
+        """Enable the built-in VFD by default on dedicated Squeezebox hardware."""
+        if self._has_vfd:
+            return replace(CONF_ENTRY_DISPLAY, default_value=True)
+        return CONF_ENTRY_DISPLAY
+
+    def _visualization_entry(self) -> ConfigEntry:
+        """Use LMS mode 5 on the Classic and preserve the defaults of other clients."""
+        if self.client.device_type == "squeezebox2":
+            return replace(
+                CONF_ENTRY_VISUALIZATION, default_value=SlimVisualisationType.VU_METER_DIGITAL.value
+            )
+        return CONF_ENTRY_VISUALIZATION
 
     async def _set_display(self) -> None:
         """Set the display config for a player."""
         display_enabled = self.mass.config.get_protocol_value(
             self.protocol_id,
             CONF_ENTRY_DISPLAY.key,
-            CONF_ENTRY_DISPLAY.default_value,
+            self._display_entry().default_value,
         )
         visualization = self.mass.config.get_protocol_value(
             self.protocol_id,
             CONF_ENTRY_VISUALIZATION.key,
-            CONF_ENTRY_VISUALIZATION.default_value,
+            self._visualization_entry().default_value,
         )
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
+        if (
+            self._has_vfd
+            and display_enabled
+            and "SLIMPROTO_FONT_DIR" not in os.environ
+            and self.client.display_control.font_dir is None
+        ):
+            self.mass.create_task(vfd_fonts.prepare(self.mass, self.client))
 
     def _update_current_media(self) -> None:
         """Take the current media from the slim client."""

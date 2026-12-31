@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from aiohttp import web
 from aioslimproto.models import EventType as SlimEventType
@@ -18,6 +18,13 @@ from music_assistant.constants import CONF_PORT, VERBOSE_LOG_LEVEL
 from music_assistant.helpers.util import is_port_in_use
 from music_assistant.models.player_provider import PlayerProvider
 
+from . import applets, haextras, sounds  # HA-EXTRAS
+from .browselibrary import (
+    BrowseLibraryHandler,
+    handle_root_redirect,
+    hide_presets,
+    make_icon_routes,
+)
 from .constants import (
     CACHE_CATEGORY_PREV_STATE,
     CONF_CLI_JSON_PORT,
@@ -49,6 +56,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
     # the clock every server time of slimproto is on: the one Sendspin runs on
     clock: Clock
     bridge_manager: SendspinBridgeManager
+    # the browse menus, queue view and transport commands of the clients (browselibrary.py)
+    browse_handler: BrowseLibraryHandler
     _unsub_queue_updated: Callable[[], None] | None = None
     _unsub_timeline_rate: Callable[[], None] | None = None
 
@@ -105,15 +114,36 @@ class SqueezelitePlayerProvider(PlayerProvider):
 
         # create the server here (also validates config and sets up the CLI) but defer
         # start() to loaded_in_mass, so we subscribe to events before accepting clients
+        # Icon/cover-art routes are built per provider (make_icon_routes) because
+        # resolving real album art needs self.mass, and aiohttp route handlers only
+        # receive the request. See make_icon_routes in browselibrary.py.
+        icon_handler, unmatched_handler = make_icon_routes(self.mass)
+        self.browse_handler = BrowseLibraryHandler(self)
         self.slimproto = SlimServer(
             cli_port=telnet_port or None,
             cli_port_json=json_port or None,
             ip_address=self.mass.streams.publish_ip,
             name="Music Assistant",
             control_port=control_port,
-            cli_command_handler=self._handle_cli_command,
+            cli_command_handler=self._dispatch_cli_command,
             clock=self._server_time,
             initial_volume=self._get_initial_volume,
+            extra_routes={
+                # Plain GET on the CLI web port (e.g. the link on a piCorePlayer's
+                # LMS settings page) goes to the Music Assistant web UI instead.
+                "/": handle_root_redirect,
+                "/html/images/{filename}": icon_handler,
+                "/music/{icon_id}/{filename}": icon_handler,
+                # the zip files of the applets offered to the devices' Applet Installer
+                applets.APPLET_ROUTE: applets.serve,
+                **haextras.routes(self.mass),  # HA-EXTRAS
+                # the sounds of Sounds & Effects, as Lyrion serves them
+                **sounds.routes(self.mass),
+                # Lowest priority - only reached if nothing above matches.
+                # See handle_unmatched's own docstring (in browselibrary.py,
+                # the function this closure wraps) for why this exists.
+                "/{tail:.*}": unmatched_handler,
+            },
             initial_power=self._get_initial_power,
         )
 
@@ -123,6 +153,7 @@ class SqueezelitePlayerProvider(PlayerProvider):
         assert self.slimproto is not None  # for type checker
         self.slimproto.cli.display_name_lookup = self._lookup_display_name
         self.slimproto.cli.elapsed_lookup = self._lookup_elapsed
+        hide_presets(self.slimproto.cli)
         # subscribe before starting the socket server: aioslimproto does not buffer
         # events, so a client connecting before we subscribe would be missed entirely
         self.slimproto.subscribe(self._handle_slimproto_event)
@@ -133,6 +164,7 @@ class SqueezelitePlayerProvider(PlayerProvider):
             self.unload_with_error(err)
             return
         self.mass.streams.register_dynamic_route(BRIDGE_STREAM_PATH, self._serve_bridge_stream)
+        self.browse_handler.start_alarm_ringer()
         # it seems that WiiM devices do not use the json rpc port that is broadcasted
         # in the discovery info but instead they just assume that the jsonrpc endpoint
         # lives on the same server as stream URL. So we need to provide a jsonrpc.js
@@ -140,6 +172,12 @@ class SqueezelitePlayerProvider(PlayerProvider):
         self.mass.streams.register_dynamic_route(
             "/jsonrpc.js", self.slimproto.cli._handle_jsonrpc_client
         )
+        # Icon/cover-art routes are registered via extra_routes in the SlimServer(...)
+        # constructor above, not here: the router is frozen once start() has run
+        # AppRunner.setup(), so a later add_get raises RuntimeError.
+        # QUEUE_UPDATED (not QUEUE_ITEMS_UPDATED) because it is signalled on every
+        # change, including shuffle/repeat toggles, so queue edits made from the MA app,
+        # voice or other integrations also refresh the client.
         self._unsub_queue_updated = self.mass.subscribe(
             self._on_queue_updated, EventType.QUEUE_UPDATED
         )
@@ -168,6 +206,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
         if bridge_manager:
             await bridge_manager.close()
         # Ensure complete cleanup
+        if (browse_handler := getattr(self, "browse_handler", None)) is not None:
+            await browse_handler.stop_alarm_ringer()
         await self._cleanup_server()
         self.mass.streams.unregister_dynamic_route(BRIDGE_STREAM_PATH)
         self.mass.streams.unregister_dynamic_route("/jsonrpc.js")
@@ -187,6 +227,9 @@ class SqueezelitePlayerProvider(PlayerProvider):
         if bridge and (position := bridge.position_in_track) is not None:
             return position
         slimclient = self.slimproto.get_player(player_id) if self.slimproto else None
+        if slimclient and slimclient.state == SlimPlayerState.STOPPED:
+            # a stopped player reports 0, as LMS does: nothing else resets what the client shows
+            return 0
         media = slimclient.current_media if slimclient else None
         if media and (source_id := media.metadata.get("source_id")):
             queue = self.mass.player_queues.get(cast("str", source_id))
@@ -251,6 +294,8 @@ class SqueezelitePlayerProvider(PlayerProvider):
                 return  # should not happen, but guard anyways
             if not self.mass.players.wants_protocol(event.player_id):
                 return
+            if slimclient.device_type == "squeezebox2":
+                slimclient.display_position = self._lookup_elapsed
             player = SqueezelitePlayer(self, event.player_id, slimclient)
             self.mass.create_task(player.setup())
             return
@@ -273,11 +318,23 @@ class SqueezelitePlayerProvider(PlayerProvider):
         player.handle_slim_event(event)
 
     def _on_queue_updated(self, event: MassEvent) -> None:
-        """Let the players show repeat and shuffle of the queue they play."""
+        """
+        Update the players for a queue that changed from any source.
+
+        The players show repeat and shuffle of the queue they play, and the queue view of a
+        client is pushed again, for changes from the MA app/web UI, voice or another
+        integration too, not just this provider's own SlimProto command handlers.
+
+        :param event: The queue updated event.
+        """
         if (queue_id := event.object_id) is None:
             return
         for protocol in self.protocols:
             cast("SqueezelitePlayer", protocol).on_queue_updated(queue_id)
+        if self.mass.closing or not self.slimproto:
+            return
+        # the same update the command handlers in browselibrary.py push
+        self.mass.create_task(self.browse_handler._push_queue_update(queue_id))
 
     async def _serve_bridge_stream(self, request: web.Request) -> web.StreamResponse:
         """Serve the stream of a Sendspin bridge to its player."""
@@ -285,6 +342,18 @@ class SqueezelitePlayerProvider(PlayerProvider):
         if not player_id or not (bridge := self.bridge_manager.get_bridge(player_id)):
             raise web.HTTPNotFound(reason=f"Unknown player: {player_id}")
         return await bridge.serve_stream(request)
+
+    async def _dispatch_cli_command(self, command: SlimCLICommand) -> Any:
+        """
+        Handle a CLI command with the browse handler, else with _handle_cli_command.
+
+        :param command: The CLI command as received from the client.
+        :raises NotImplementedError: When neither handles it, so aioslimproto's built-in does.
+        """
+        try:
+            return await self.browse_handler(command)
+        except NotImplementedError:
+            return await self._handle_cli_command(command)
 
     async def _handle_cli_command(self, command: SlimCLICommand) -> None:
         """

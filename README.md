@@ -1,6 +1,22 @@
 Music Assistant
 ==================================
 
+> **This branch (`dev-squeezelite-browse`)** carries a working set of patches to the Squeezelite
+> provider (`provider.py`/`browselibrary.py`/`player.py`, plus menu icons in `static/`) that let a
+> SlimProto client (JiveLite/piCorePlayer, or a real Squeezebox) browse the MA library directly
+> and stay in sync with queue/playback changes, instead of only playing whatever MA pushes to it.
+> It's a fork branch for other MA developers to read and build on, not an upstream release. Its
+> `aioslimproto` requirement is pinned to a tested revision of
+> [Kezzsim/aioslimproto](https://github.com/Kezzsim/aioslimproto/tree/ma-squeezelite-browse)
+> in the Squeezelite manifest and `requirements_all.txt`. This fork builds on
+> [Jeff Lawrence's work](https://github.com/lawrence-jeff/MA-SqueezeliteBrowse) and adds
+> Boom/Classic VFD navigation and legacy Sendspin buffering. Use the developer image with
+> `SERVER_REPO: "Kezzsim/server@dev-squeezelite-browse"`. See the
+> [deployment and checkpoint notes](https://github.com/Kezzsim/MA-SqueezeliteBrowse/blob/main/docs/masqueeze.md)
+> for font downloads, timezone, group quality, known limitations and rollback.
+>
+> Everything below this point is upstream's own README, unmodified.
+
 **Music Assistant Server**
 
 [![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/music-assistant/server?utm_source=badge)

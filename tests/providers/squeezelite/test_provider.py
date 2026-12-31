@@ -34,6 +34,112 @@ from music_assistant.providers.squeezelite.sendspin_bridge import (
 PLAYER_COMMANDS = ("cmd_play", "cmd_pause", "cmd_play_pause", "cmd_stop")
 
 
+def _browse_provider(*, closing: bool = False) -> MagicMock:
+    provider = MagicMock()
+    provider.mass.closing = closing
+    provider.protocols = []
+    provider.browse_handler._push_queue_update = MagicMock(return_value="refresh")
+    return provider
+
+
+def test_a_queue_change_from_anywhere_refreshes_the_devices_queue_view() -> None:
+    """A change made in the app pushes the queue view of the clients again."""
+    provider = _browse_provider()
+    SqueezelitePlayerProvider._on_queue_updated(provider, MagicMock(object_id="p1"))
+    provider.browse_handler._push_queue_update.assert_called_once_with("p1")
+    provider.mass.create_task.assert_called_once_with("refresh")
+
+
+@pytest.mark.parametrize("case", ["closing", "no server", "no id"])
+def test_a_queue_change_is_ignored_when_there_is_nothing_to_push_to(case: str) -> None:
+    """While shutting down, before the server exists, or without a queue id, nothing happens."""
+    provider = _browse_provider(closing=case == "closing")
+    if case == "no server":
+        provider.slimproto = None
+    event = MagicMock(object_id=None if case == "no id" else "p1")
+    SqueezelitePlayerProvider._on_queue_updated(provider, event)
+    provider.mass.create_task.assert_not_called()
+
+
+async def test_a_command_the_browse_handler_leaves_goes_to_the_group_aware_handler() -> None:
+    """The browse handler answers first; what it leaves goes to _handle_cli_command."""
+    provider = MagicMock()
+    provider.browse_handler = AsyncMock(side_effect=NotImplementedError)
+    provider._handle_cli_command = AsyncMock(return_value=None)
+    command = SlimCLICommand(command="pause", args=["1"], kwargs={}, player_id="p1")
+    await SqueezelitePlayerProvider._dispatch_cli_command(provider, command)
+    provider._handle_cli_command.assert_awaited_once_with(command)
+
+    provider.browse_handler = AsyncMock(return_value={"ok": 1})
+    provider._handle_cli_command.reset_mock()
+    assert await SqueezelitePlayerProvider._dispatch_cli_command(provider, command) == {"ok": 1}
+    provider._handle_cli_command.assert_not_awaited()
+
+
+def _elapsed_provider(
+    *,
+    state: SlimPlayerState = SlimPlayerState.PLAYING,
+    metadata: dict[str, object] | None = None,
+    queue_item_id: str = "qi1",
+    bridge_position: float | None = None,
+) -> MagicMock:
+    provider = MagicMock()
+    provider.bridge_manager.get_bridge.return_value = (
+        MagicMock(position_in_track=bridge_position) if bridge_position is not None else None
+    )
+    media = MagicMock(
+        metadata={"source_id": "q1", "queue_item_id": "qi1"} if metadata is None else metadata
+    )
+    provider.slimproto.get_player.return_value = MagicMock(state=state, current_media=media)
+    provider.mass.player_queues.get.return_value = MagicMock(
+        current_item=MagicMock(queue_item_id=queue_item_id), corrected_elapsed_time=107.5
+    )
+    return provider
+
+
+def test_the_position_reported_is_the_one_in_the_track_of_the_queue() -> None:
+    """After a seek the player counts from the new stream; the queue has the track's position."""
+    provider = _elapsed_provider()
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == 107.5
+    provider.mass.player_queues.get.assert_called_once_with("q1")
+
+
+def test_the_sendspin_bridge_position_comes_first() -> None:
+    """A player that plays for its Sendspin bridge reports the bridge's position."""
+    provider = _elapsed_provider(bridge_position=12.0)
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == 12.0
+    provider.mass.player_queues.get.assert_not_called()
+
+
+def test_a_stopped_player_reports_position_zero() -> None:
+    """A stopped player shows 0:00, as on LMS, not the position it stopped at."""
+    provider = _elapsed_provider(state=SlimPlayerState.STOPPED)
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == 0
+
+
+@pytest.mark.parametrize(
+    ("metadata", "queue_item_id"),
+    [
+        ({}, "qi1"),  # not a stream of a queue, such as an announcement
+        ({"source_id": "q1", "queue_item_id": "qi1"}, "qi2"),  # the queue moved on
+    ],
+    ids=["no_queue_item", "other_track"],
+)
+def test_the_players_own_position_is_used_without_a_matching_queue_track(
+    metadata: dict[str, object], queue_item_id: str
+) -> None:
+    """None leaves the position to the player's own elapsed time."""
+    provider = _elapsed_provider(metadata=metadata, queue_item_id=queue_item_id)
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
+
+
+def test_an_unknown_player_has_no_position() -> None:
+    """A player the server does not know is left to aioslimproto."""
+    provider = _elapsed_provider()
+    provider.slimproto.get_player.return_value = None
+    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
+
+
 def test_the_provider_syncs_no_players_itself() -> None:
     """Squeezelite players are synced by the Sendspin provider, through their bridges."""
     assert ProviderFeature.SYNC_PLAYERS not in SUPPORTED_FEATURES
@@ -99,61 +205,12 @@ def test_a_client_without_a_bridge_reports_its_own_position() -> None:
     assert SqueezelitePlayerProvider._lookup_elapsed(provider, "other") is None
 
 
-def _elapsed_provider(
-    *,
-    metadata: dict[str, object] | None = None,
-    queue_item_id: str = "qi1",
-    bridge_position: float | None = None,
-) -> MagicMock:
-    provider = MagicMock()
-    provider.bridge_manager.get_bridge.return_value = (
-        MagicMock(position_in_track=bridge_position) if bridge_position is not None else None
-    )
-    media = MagicMock(
-        metadata={"source_id": "q1", "queue_item_id": "qi1"} if metadata is None else metadata
-    )
-    provider.slimproto.get_player.return_value = MagicMock(current_media=media)
-    provider.mass.player_queues.get.return_value = MagicMock(
-        current_item=MagicMock(queue_item_id=queue_item_id), corrected_elapsed_time=107.5
-    )
-    return provider
-
-
-def test_the_position_reported_is_the_one_in_the_track_of_the_queue() -> None:
-    """After a seek the player counts from the new stream; the queue has the track's position."""
-    provider = _elapsed_provider()
-    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == 107.5
-    provider.mass.player_queues.get.assert_called_once_with("q1")
-
-
-def test_the_sendspin_bridge_position_comes_first() -> None:
-    """A player that plays for its Sendspin bridge reports the bridge's position."""
-    provider = _elapsed_provider(bridge_position=12.0)
-    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") == 12.0
-    provider.mass.player_queues.get.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("metadata", "queue_item_id"),
-    [
-        ({}, "qi1"),  # not a stream of a queue, such as an announcement
-        ({"source_id": "q1", "queue_item_id": "qi1"}, "qi2"),  # the queue moved on
-    ],
-    ids=["no_queue_item", "other_track"],
-)
-def test_the_players_own_position_is_used_without_a_matching_queue_track(
-    metadata: dict[str, object], queue_item_id: str
-) -> None:
-    """None leaves the position to the player's own elapsed time."""
-    provider = _elapsed_provider(metadata=metadata, queue_item_id=queue_item_id)
-    assert SqueezelitePlayerProvider._lookup_elapsed(provider, "p1") is None
-
-
 async def test_the_cli_reports_the_name_and_position_music_assistant_shows() -> None:
     """Loading the provider hands its lookups to the CLI, which reports them to the clients."""
     provider = SqueezelitePlayerProvider.__new__(SqueezelitePlayerProvider)
     provider.slimproto = MagicMock(start=AsyncMock())
     provider.mass = MagicMock()
+    provider.browse_handler = MagicMock(stop_alarm_ringer=AsyncMock())
 
     with patch.object(PlayerProvider, "loaded_in_mass", new=AsyncMock()):
         await provider.loaded_in_mass()
@@ -210,7 +267,8 @@ async def test_the_cli_hands_its_commands_to_the_provider() -> None:
     ):
         await provider.handle_async_init()
 
-    assert slim_server.call_args.kwargs["cli_command_handler"] == provider._handle_cli_command
+    # the browse handler first, then _handle_cli_command (see _dispatch_cli_command)
+    assert slim_server.call_args.kwargs["cli_command_handler"] == provider._dispatch_cli_command
 
 
 def _cli_provider(role: ProtocolRole = ProtocolRole.NATIVE) -> MagicMock:
@@ -473,6 +531,7 @@ async def test_the_bridge_stream_route_follows_the_provider() -> None:
     provider.slimproto = MagicMock(start=AsyncMock(), stop=AsyncMock())
     provider.mass = MagicMock()
     provider.bridge_manager = bridge_manager = MagicMock(close=AsyncMock())
+    provider.browse_handler = MagicMock(stop_alarm_ringer=AsyncMock())
 
     with patch.object(PlayerProvider, "loaded_in_mass", new=AsyncMock()):
         await provider.loaded_in_mass()
@@ -497,6 +556,7 @@ async def test_the_provider_follows_queue_changes_while_loaded() -> None:
     provider.slimproto = MagicMock(start=AsyncMock(), stop=AsyncMock())
     provider.mass = MagicMock()
     provider.bridge_manager = MagicMock(close=AsyncMock())
+    provider.browse_handler = MagicMock(stop_alarm_ringer=AsyncMock())
 
     with patch.object(PlayerProvider, "loaded_in_mass", new=AsyncMock()):
         await provider.loaded_in_mass()

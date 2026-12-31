@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -16,9 +17,11 @@ from aioslimproto.models import (
     MediaDetails,
     RemoteCode,
     SlimEvent,
+    VisualisationType,
 )
 from aioslimproto.models import EventType as SlimEventType
 from aioslimproto.models import PlayerState as SlimPlayerState
+from aioslimproto.models import Preset as SlimPreset
 from music_assistant_models.audio_processing import AudioOutputDetails, AudioProcessingChain
 from music_assistant_models.constants import PLAYER_CONTROL_NATIVE
 from music_assistant_models.enums import (
@@ -58,6 +61,8 @@ from music_assistant.providers.squeezelite.provider import SqueezelitePlayerProv
 from tests.common import use_real_create_task
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from aioslimproto.models import MediaMetadata
     from music_assistant_models.config_entries import ConfigEntry
 
@@ -430,6 +435,176 @@ async def test_a_stream_gets_the_whole_tracks_duration_also_after_a_seek(
     assert type(told) is type(expected)
 
 
+@pytest.mark.parametrize(
+    ("media_type", "item_id", "has_album", "expected_icon"),
+    [
+        (MediaType.RADIO, "7", False, "music/radio-7/cover.jpg"),
+        (MediaType.PLAYLIST, "5", False, "music/playlist-5/cover.jpg"),
+        (MediaType.ALBUM, "42", False, "music/42/cover.jpg"),
+        # a track shows the art of its album, which has a library id
+        (MediaType.TRACK, "9", True, "music/42/cover.jpg"),
+        # an episode has no library album, so it is identified by its uri
+        (MediaType.PODCAST_EPISODE, "3", False, None),
+    ],
+)
+async def test_presets_get_an_icon_for_every_kind_of_item(
+    media_type: MediaType, item_id: str, has_album: bool, expected_icon: str | None
+) -> None:
+    """A preset of any media type has an icon the server's icon route can resolve."""
+    player, mass = _player_with_mocked_mass()
+    player.client = MagicMock()
+    item = MagicMock(media_type=media_type, item_id=item_id, uri=f"library://x/{item_id}")
+    item.name = "Item"
+    item.album = MagicMock(item_id="42") if has_album else None
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, *_a: (
+        item.uri if key == "preset_1" else None
+    )
+    mass.music.get_item_by_uri = AsyncMock(return_value=item)
+    await player._set_preset_items()
+
+    icon = player.client.presets[0].icon
+    if expected_icon is None:
+        assert icon.startswith("music/uri-")
+        assert icon.endswith("/cover.jpg")
+    else:
+        assert icon == expected_icon
+
+
+def _saved(mass: MagicMock, key: str) -> list[Any]:
+    """Return the values saved to the protocol config under a key, in order."""
+    return [
+        call.args[2]
+        for call in mass.config.set_protocol_value.call_args_list
+        if call.args[1] == key
+    ]
+
+
+async def _set_up_player(
+    stored: dict[str, Any] | None = None,
+) -> tuple[SqueezelitePlayer, MagicMock]:
+    """Return a player that has been set up, with the writes of its setup forgotten."""
+    player, mass = _connecting_player(set(), stored=stored)
+    await player.setup()
+    mass.config.set_protocol_value.reset_mock()
+    return player, mass
+
+
+def _update(player: SqueezelitePlayer) -> None:
+    """Let the player handle an update of its client, as the library signals it."""
+    with (
+        patch.object(player, "update_state"),
+        patch.object(player, "_report_delivered_format"),
+    ):
+        player.handle_slim_event(SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1"))
+
+
+async def test_the_player_offers_its_mute_to_music_assistant() -> None:
+    """The library mutes with zero gain, so the mute is safe to offer and Music Assistant shows it."""
+    provider = MagicMock()
+    client = MagicMock(player_id="p1", device_model="Squeezebox", max_sample_rate=192000)
+    player = SqueezelitePlayer(provider, "p1", client)
+
+    assert PlayerFeature.VOLUME_MUTE in player.supported_features
+
+
+@pytest.mark.parametrize("muted", [True, False])
+async def test_the_mute_goes_to_the_client(muted: bool) -> None:
+    """The library's mute silences the player with zero gain and keeps the level."""
+    player, _mass = await _set_up_player()
+
+    await player.volume_mute(muted)
+
+    player.client.mute.assert_awaited_once_with(muted)
+    player.client.volume_set.assert_not_awaited()
+
+
+async def test_the_mute_is_reported_as_the_client_has_it() -> None:
+    """Music Assistant is told the mute, and the volume is the level the player returns to."""
+    player, _mass = await _set_up_player()
+    player.client.muted = True
+    player.client.volume_level = 40
+
+    player.update_attributes()
+
+    assert player.volume_muted is True
+    assert player.volume_level == 40
+
+
+async def test_a_saved_mute_is_restored_on_connect() -> None:
+    """A player that was muted when it went away comes back muted, until it is unmuted."""
+    player, mass = _connecting_player(
+        set(), stored={CONF_STORED_VOLUME: 50, CONF_STORED_MUTED: True}
+    )
+
+    await player.setup()
+
+    player.client.mute.assert_awaited_once_with(True)
+    mass.players.register.assert_awaited_once_with(player)
+
+
+@pytest.mark.parametrize("stored", [{CONF_STORED_VOLUME: 50}, {CONF_STORED_MUTED: False}])
+async def test_a_player_that_was_not_muted_is_not_muted_on_connect(stored: dict[str, Any]) -> None:
+    """Nothing saved, or a saved unmuted state, leaves the player as it connected."""
+    player, _mass = _connecting_player(set(), stored=stored)
+
+    await player.setup()
+
+    player.client.mute.assert_not_awaited()
+
+
+async def test_the_mute_a_player_starts_with_is_not_saved_over_the_remembered_one() -> None:
+    """The client starts unmuted: connecting must not replace a saved mute before it is restored."""
+    player, mass = _connecting_player(
+        set(), stored={CONF_STORED_VOLUME: 50, CONF_STORED_MUTED: True}
+    )
+    player.client.muted = False
+
+    _update(player)
+
+    assert _saved(mass, CONF_STORED_MUTED) == []
+
+
+async def test_a_change_of_the_mute_after_connecting_is_saved_once() -> None:
+    """A mute or an unmute, made on the device or in Music Assistant, is kept for the next connect."""
+    player, mass = await _set_up_player()
+
+    player.client.muted = True
+    _update(player)
+    _update(player)
+    assert _saved(mass, CONF_STORED_MUTED) == [True]
+
+    player.client.muted = False
+    _update(player)
+    assert _saved(mass, CONF_STORED_MUTED) == [True, False]
+
+
+async def test_the_restored_volume_is_not_saved_again() -> None:
+    """The volume a player starts with is the saved one, so connecting saves nothing."""
+    player, mass = _connecting_player(set(), stored={CONF_STORED_VOLUME: 35})
+    # restored on connect, by the provider's _get_initial_volume
+    player.client.volume_level = 35
+
+    await player.setup()
+    _update(player)
+
+    player.client.volume_set.assert_not_awaited()
+    mass.config.set_protocol_value.assert_not_called()
+
+
+async def test_a_volume_from_the_legacy_cache_is_carried_into_the_player_config() -> None:
+    """Connecting copies the volume restored from the cache entry over once, before it expires."""
+    player, mass = _connecting_player(set(), stored={})
+    # restored on connect from the legacy cache entry, by the provider's _get_initial_volume
+    player.client.volume_level = 55
+
+    await player.setup()
+
+    assert _saved(mass, CONF_STORED_VOLUME) == [55]
+    mass.config.set_protocol_value.reset_mock()
+    _update(player)
+    mass.config.set_protocol_value.assert_not_called()
+
+
 async def test_play_media_resets_elapsed_anchor() -> None:
     """A new stream does not carry the previous stream's position."""
     player, mass = _player_with_mocked_mass()
@@ -486,6 +661,7 @@ def _player_for_volume_restore(
     """
     player, mass = _player_with_mocked_mass()
     player._provider = MagicMock(mass=mass, instance_id="squeezelite_1")
+    player._attr_supported_features = set()
     player.logger = MagicMock()
     # no power control, so these tests leave the power state alone
     player._attr_supported_features = set()
@@ -568,7 +744,12 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
     """A volume change made on the player itself (e.g. JiveLite) is kept for the next connect."""
     stored: dict[str, object] = {}
     player, mass = _player_for_volume_restore(stored, None)
-    with patch.object(player, "update_attributes"), patch.object(player, "update_state"):
+    # the volume is saved where the attributes are updated from the client
+    client = cast("MagicMock", player.client)
+    client.state = SlimPlayerState.STOPPED
+    client.connected = True
+    client.current_media = None
+    with patch.object(player, "update_state"), patch.object(player, "_report_delivered_format"):
         await player.setup()
         mass.config.set_protocol_value.reset_mock()
         event = SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1")
@@ -578,7 +759,8 @@ async def test_volume_changed_on_the_player_is_stored() -> None:
         assert stored[CONF_STORED_VOLUME] == 65
 
         player.handle_slim_event(event)
-        mass.config.set_protocol_value.assert_called_once()
+        # the volume, once
+        assert mass.config.set_protocol_value.call_count == 1
 
 
 def _protocol_of_a_device(volume_control: str = PLAYER_CONTROL_NATIVE) -> SqueezelitePlayer:
@@ -729,16 +911,19 @@ async def test_a_change_of_the_mute_after_connecting_is_saved_once() -> None:
 
 
 def _connecting_player(
-    features: set[PlayerFeature], saved_power: bool | None = None
+    features: set[PlayerFeature],
+    saved_power: bool | None = None,
+    stored: dict[str, Any] | None = None,
 ) -> tuple[SqueezelitePlayer, MagicMock]:
     """
     Return a connecting player whose stored config values are mocked.
 
     :param features: The supported features of the player.
     :param saved_power: The power state stored for the player, None when none is stored.
+    :param stored: The config values stored for the player, else just a volume of 50.
     """
     player, mass = _player_with_mocked_mass()
-    stored: dict[str, object] = {CONF_STORED_VOLUME: 50}
+    stored = {CONF_STORED_VOLUME: 50} if stored is None else dict(stored)
     if saved_power is not None:
         stored[CONF_STORED_POWER] = saved_power
     mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: stored.get(
@@ -760,8 +945,8 @@ def _connecting_player(
         muted=False,
     )
     client.name = "Kitchen"
-    client.stop = AsyncMock()
-    client.power = AsyncMock()
+    for method in ("stop", "power", "mute", "volume_set"):
+        setattr(client, method, AsyncMock())
     player.client = client
     mass.players.register = AsyncMock()
     mass.players.cmd_power = AsyncMock()
@@ -848,6 +1033,39 @@ def test_the_settings_entries_of_a_player_can_be_serialized(entry: ConfigEntry) 
     entry.to_dict()
     if entry.options:
         assert entry.default_value in {option.value for option in entry.options}
+
+
+@pytest.mark.parametrize(
+    ("device", "enabled", "visual"),
+    [
+        ("squeezebox2", True, VisualisationType.VU_METER_DIGITAL),
+        ("boom", True, VisualisationType.NONE),
+        ("controller", False, VisualisationType.NONE),
+    ],
+)
+async def test_display_defaults_match_settings_and_honor_overrides(
+    device: str, enabled: bool, visual: VisualisationType
+) -> None:
+    """A clean player and the config form must choose the same display mode."""
+    provider = MagicMock(instance_id="squeezelite")
+    provider.mass.config.get_base_protocol_config.return_value = MagicMock()
+    client = MagicMock(device_type=device, device_model=device, max_sample_rate=48000)
+    client.configure_display = AsyncMock()
+    player = SqueezelitePlayer(provider, "test", client)
+    settings: dict[str, str | bool] = {}
+    provider.mass.config.get_protocol_value.side_effect = lambda _id, key, default: settings.get(
+        key, default
+    )
+    assert player._display_entry().default_value == enabled
+    assert player._visualization_entry().default_value == visual.value
+    await player._set_display()
+    client.configure_display.assert_awaited_with(visualisation=visual, disabled=not enabled)
+    settings[CONF_ENTRY_DISPLAY.key] = False
+    settings[CONF_ENTRY_VISUALIZATION.key] = "none"
+    await player._set_display()
+    client.configure_display.assert_awaited_with(
+        visualisation=VisualisationType.NONE, disabled=True
+    )
 
 
 @pytest.mark.parametrize(
@@ -949,6 +1167,7 @@ async def test_play_media_plays_the_stream_of_the_player_itself() -> None:
     """A player on its own gets its own stream, in its own codec, started once it is buffered."""
     player, mass = _connected_player()
     mass.player_queues.get.return_value = None
+    mass.player_queues.get_item.return_value = None
     mass.streams.resolve_stream_url = AsyncMock(
         return_value="http://127.0.0.1:8097/single/s1/queue_1/q2/aa:bb:cc:dd:ee:ff.flac"
     )
@@ -1291,6 +1510,25 @@ def _button_event(data: dict[str, int | str]) -> SlimEvent:
     return SlimEvent(type=SlimEventType.PLAYER_BTN_EVENT, player_id="p1", data=data)
 
 
+async def test_boom_sleep_cycle() -> None:
+    """Repeated remote sleep presses step through timed choices and cancel."""
+    player, mass = _player_with_mocked_mass()
+    player._player = MagicMock(player_id="kitchen")
+    player._has_vfd = True
+    player.client = MagicMock(powered=True, current_media=None)
+    player.client.display_control.disabled = False
+    player.client.show_menu = AsyncMock()
+    mass.players.get_sleep_timer.side_effect = [None, time.time() + 900, time.time() + 5400]
+    press = _button_event({"type": "ir", "code": RemoteCode.SLEEP})
+    await player._handle_player_button_event(press)
+    mass.players.set_sleep_timer.assert_called_with("kitchen", seconds=900)
+    await player._handle_player_button_event(press)
+    mass.players.set_sleep_timer.assert_called_with("kitchen", seconds=1800)
+    await player._handle_player_button_event(press)
+    mass.players.clear_sleep_timer.assert_called_once_with("kitchen")
+    player.client.show_menu.assert_awaited_with("Sleep timer", "Off", duration=3)
+
+
 @pytest.mark.parametrize(
     ("data", "target", "command", "played"),
     [
@@ -1550,6 +1788,141 @@ async def test_the_stream_of_the_bridge_reports_its_own_format() -> None:
     await _report_update(player)
 
     cast("AsyncMock", player.client.update_metadata).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "device_type", "count"),
+    [
+        ("baby", "squeezeplay", 6),
+        (None, "boom", 6),
+        ("fab4", "squeezeplay", 10),
+        (None, "squeezelite", 10),
+    ],
+)
+async def test_a_radio_or_boom_gets_six_presets(
+    model: str | None, device_type: str, count: int
+) -> None:
+    """The settings offer as many presets as the device has buttons for."""
+    player, mass = _player_with_mocked_mass()
+    capabilities = {"Model": model} if model else {}
+    player.client = SimpleNamespace(presets=[], device_type=device_type, _capabilities=capabilities)
+
+    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    mass.music.playlists.iter_library_items = _no_library_items
+    mass.music.radio.iter_library_items = _no_library_items
+    mass.webserver.auth.list_users = AsyncMock(return_value=[])
+    mass.config.get_protocol_value.return_value = None
+    entries = await player.get_config_entries()
+    assert [e.key for e in entries if e.key.startswith("preset_")] == [
+        f"preset_{index}" for index in range(1, count + 1)
+    ]
+
+
+async def test_a_radio_keeps_a_preset_set_above_six_in_its_settings() -> None:
+    """A preset set when the Radio had ten stays in the settings, so that it can be cleared."""
+    player, mass = _player_with_mocked_mass()
+    player.client = SimpleNamespace(
+        presets=[], device_type="squeezeplay", _capabilities={"Model": "baby"}
+    )
+
+    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    mass.music.playlists.iter_library_items = _no_library_items
+    mass.music.radio.iter_library_items = _no_library_items
+    mass.webserver.auth.list_users = AsyncMock(return_value=[])
+    stored = {"preset_8": "library://radio/7"}
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, *_a, **_k: stored.get(key)
+    entries = await player.get_config_entries()
+    assert [e.key for e in entries if e.key.startswith("preset_")] == [
+        f"preset_{index}" for index in range(1, 9)
+    ]
+
+
+async def test_a_preset_saved_on_the_device_is_offered_in_the_settings() -> None:
+    """A track held on a preset button shows in the setting instead of an empty choice."""
+    player, mass = _player_with_mocked_mass()
+    saved = SlimPreset(uri="library://track/9", text="Song", icon="")
+    player.client = SimpleNamespace(presets=[saved], device_type="squeezeplay", _capabilities={})
+
+    async def _no_library_items(*_args: object, **_kwargs: object) -> AsyncIterator[object]:
+        return
+        yield  # pragma: no cover - makes this an async generator
+
+    mass.music.playlists.iter_library_items = _no_library_items
+    mass.music.radio.iter_library_items = _no_library_items
+    mass.webserver.auth.list_users = AsyncMock(return_value=[])
+    entries = await player.get_config_entries()
+    preset_1 = next(e for e in entries if e.key == "preset_1")
+    assert [(o.value, o.title) for o in preset_1.options] == [("library://track/9", "Song")]
+
+
+async def test_a_preset_that_is_not_set_keeps_the_place_of_the_next_one() -> None:
+    """Preset 3 stays on button 3 when 1 and 2 are empty; empty ones at the end are dropped."""
+    player, mass = _player_with_mocked_mass()
+    player.client = SimpleNamespace(
+        presets=[], device_type="squeezeplay", _capabilities={"Model": "baby"}
+    )
+    item = MagicMock(media_type=MediaType.RADIO, item_id="7", uri="library://radio/7")
+    item.name = "Station"
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, *_a: (
+        item.uri if key == "preset_3" else None
+    )
+    mass.music.get_item_by_uri = AsyncMock(return_value=item)
+    await player._set_preset_items()
+    assert [preset.uri for preset in player.client.presets] == ["", "", "library://radio/7"]
+    assert player.client.presets[2].text == "Station"
+
+
+async def test_set_preset_stores_the_item_and_hands_the_presets_to_the_device() -> None:
+    """A preset saved on the device is the player's setting, as one set in Music Assistant."""
+    player, mass = _player_with_mocked_mass()
+    player._set_preset_items = AsyncMock()  # type: ignore[method-assign]
+    await player.set_preset(2, "library://album/42")
+    mass.config.set_protocol_value.assert_called_once_with("p1", "preset_2", "library://album/42")
+    player._set_preset_items.assert_awaited_once()
+
+
+async def test_the_button_of_a_preset_that_is_not_set_plays_nothing() -> None:
+    """Its stand-in has no uri: there is nothing to play."""
+    player, mass = _player_with_mocked_mass()
+    _queue_of_a_player_alone(player)
+    player.client.presets = [
+        SlimPreset(uri="", text="", icon=""),
+        SlimPreset(uri="library://radio/7", text="Station", icon=""),
+    ]
+    mass.player_queues.play_media = AsyncMock()
+    await player._handle_player_cli_event(_cli_event("button preset_1.single"))
+    mass.player_queues.play_media.assert_not_awaited()
+    await player._handle_player_cli_event(_cli_event("button preset_2.single"))
+    mass.player_queues.play_media.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("capabilities", "expected"),
+    [
+        ({"Model": "baby", "Firmware": "7.7.3-r16676"}, "community_firmware_recommended"),
+        ({"Model": "fab4", "Firmware": "7.8.0-r16754"}, "community_firmware_recommended"),
+        ({"Model": "baby", "Firmware": "9.0.2-r17160"}, "community_firmware_installed"),
+        ({"Model": "baby"}, "community_firmware_recommended"),
+        ({"Model": "squeezelite", "Firmware": "v1.9.0"}, None),
+        ({}, None),
+    ],
+)
+def test_a_radio_or_touch_is_pointed_to_the_community_firmware(
+    capabilities: dict[str, str], expected: str | None
+) -> None:
+    """Logitech's last firmware (7.x) gets a recommendation; the community firmware (8+) a note."""
+    player, _mass = _player_with_mocked_mass()
+    player.client = SimpleNamespace(_capabilities=capabilities)
+    hint = player._firmware_hint()
+    assert [entry.key for entry in hint] == ([expected] if expected else [])
+    if hint:
+        assert hint[0].translation_params == [capabilities.get("Firmware", "?")]
 
 
 # ---------------------------------------------------------------- live stream metadata
