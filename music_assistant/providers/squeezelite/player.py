@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import time
 from dataclasses import replace
+from datetime import time as dt_time
 from typing import TYPE_CHECKING, cast
 
 from aioslimproto.models import ButtonCode, RemoteCode, SlimEvent
@@ -53,6 +54,10 @@ from .constants import (
     CONF_ENTRY_BRIGHTNESS_ON,
     CONF_ENTRY_CLOCK_12H,
     CONF_ENTRY_DISPLAY,
+    CONF_ENTRY_NIGHT_BRIGHTNESS,
+    CONF_ENTRY_NIGHT_END,
+    CONF_ENTRY_NIGHT_START,
+    CONF_ENTRY_SHOW_DATE,
     CONF_ENTRY_TRACK_SELECT,
     CONF_ENTRY_VISUALIZATION,
     CONF_STORED_MUTED,
@@ -361,7 +366,15 @@ class SqueezelitePlayer(PlayerProtocol):
             self._display_entry(),
             self._visualization_entry(),
             *(
-                [CONF_ENTRY_CLOCK_12H, CONF_ENTRY_BRIGHTNESS_ON, CONF_ENTRY_BRIGHTNESS_OFF]
+                [
+                    CONF_ENTRY_CLOCK_12H,
+                    CONF_ENTRY_SHOW_DATE,
+                    CONF_ENTRY_BRIGHTNESS_ON,
+                    CONF_ENTRY_BRIGHTNESS_OFF,
+                    CONF_ENTRY_NIGHT_BRIGHTNESS,
+                    CONF_ENTRY_NIGHT_START,
+                    CONF_ENTRY_NIGHT_END,
+                ]
                 if self._has_vfd
                 else []
             ),
@@ -948,11 +961,21 @@ class SqueezelitePlayer(PlayerProtocol):
         return CONF_ENTRY_VISUALIZATION
 
     def _brightness(self, entry: ConfigEntry) -> int | None:
-        """Return the display brightness a setting holds, None for automatic."""
+        """Return the display brightness a setting holds, None when it is not a level."""
         value = self.mass.config.get_protocol_value(
             self.protocol_id, entry.key, entry.default_value
         )
         return int(value) if isinstance(value, str) and value.isdigit() else None
+
+    def _night_time(self, entry: ConfigEntry) -> dt_time:
+        """Return the time of day a setting holds, its default when it is unreadable."""
+        value = self.mass.config.get_protocol_value(
+            self.protocol_id, entry.key, entry.default_value
+        )
+        try:
+            return dt_time.fromisoformat(str(value))
+        except ValueError:
+            return dt_time.fromisoformat(str(entry.default_value))
 
     async def _set_display(self) -> None:
         """Set the display config for a player."""
@@ -975,6 +998,16 @@ class SqueezelitePlayer(PlayerProtocol):
         )
         self.client.brightness_on = self._brightness(CONF_ENTRY_BRIGHTNESS_ON)
         self.client.brightness_off = self._brightness(CONF_ENTRY_BRIGHTNESS_OFF)
+        self.client.night_brightness = self._brightness(CONF_ENTRY_NIGHT_BRIGHTNESS)
+        self.client.night_start = self._night_time(CONF_ENTRY_NIGHT_START)
+        self.client.night_end = self._night_time(CONF_ENTRY_NIGHT_END)
+        self.client.show_date = bool(
+            self.mass.config.get_protocol_value(
+                self.protocol_id,
+                CONF_ENTRY_SHOW_DATE.key,
+                CONF_ENTRY_SHOW_DATE.default_value,
+            )
+        )
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )

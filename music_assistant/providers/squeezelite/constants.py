@@ -17,6 +17,11 @@ CONF_CLOCK_12H = "clock_12h"
 CONF_BRIGHTNESS_ON = "brightness_on"
 CONF_BRIGHTNESS_OFF = "brightness_off"
 BRIGHTNESS_AUTO = "auto"
+CONF_NIGHT_BRIGHTNESS = "night_brightness"
+CONF_NIGHT_START = "night_start"
+CONF_NIGHT_END = "night_end"
+NIGHT_BRIGHTNESS_SAME = "same"
+CONF_SHOW_DATE = "show_date"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
 CONF_STORED_MUTED = "stored_muted"
@@ -84,6 +89,46 @@ CONF_ENTRY_BRIGHTNESS_OFF = ConfigEntry(
     type=ConfigEntryType.STRING,
     default_value=BRIGHTNESS_AUTO,
     options=[ConfigValueOption(x) for x in (BRIGHTNESS_AUTO, "5", "4", "3", "2", "1", "0")],
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+CONF_ENTRY_SHOW_DATE = ConfigEntry(
+    key=CONF_SHOW_DATE,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+CONF_ENTRY_NIGHT_BRIGHTNESS = ConfigEntry(
+    key=CONF_NIGHT_BRIGHTNESS,
+    type=ConfigEntryType.STRING,
+    default_value=NIGHT_BRIGHTNESS_SAME,
+    options=[ConfigValueOption(x) for x in (NIGHT_BRIGHTNESS_SAME, "4", "3", "2", "1", "0")],
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+# every half hour, as "22:00"
+_TIME_OPTIONS = [
+    ConfigValueOption(
+        f"{hour:02d}:{minute:02d}",
+        title=f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'}",
+    )
+    for hour in range(24)
+    for minute in (0, 30)
+]
+CONF_ENTRY_NIGHT_START = ConfigEntry(
+    key=CONF_NIGHT_START,
+    type=ConfigEntryType.STRING,
+    default_value="22:00",
+    options=_TIME_OPTIONS,
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+CONF_ENTRY_NIGHT_END = ConfigEntry(
+    key=CONF_NIGHT_END,
+    type=ConfigEntryType.STRING,
+    default_value="07:00",
+    options=_TIME_OPTIONS,
     required=False,
     depends_on=CONF_DISPLAY,
 )

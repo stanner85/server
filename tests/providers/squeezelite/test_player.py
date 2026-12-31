@@ -2100,7 +2100,15 @@ async def test_the_display_settings_of_a_boom_reach_the_client() -> None:
     player, mass = _player_with_mocked_mass()
     player._has_vfd = True
     player.client = MagicMock(configure_display=AsyncMock())
-    stored = {"clock_12h": True, "brightness_on": "auto", "brightness_off": "0"}
+    stored = {
+        "clock_12h": True,
+        "brightness_on": "auto",
+        "brightness_off": "0",
+        "show_date": True,
+        "night_brightness": "1",
+        "night_start": "23:30",
+        "night_end": "nonsense",
+    }
     mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: stored.get(
         key, default
     )
@@ -2110,3 +2118,7 @@ async def test_the_display_settings_of_a_boom_reach_the_client() -> None:
     assert player.client.clock_12h is True
     assert player.client.brightness_on is None
     assert player.client.brightness_off == 0
+    assert player.client.show_date is True
+    assert player.client.night_brightness == 1
+    assert player.client.night_start.isoformat("minutes") == "23:30"
+    assert player.client.night_end.isoformat("minutes") == "07:00"
