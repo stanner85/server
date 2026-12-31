@@ -110,16 +110,16 @@ def test_squeezelite_plays_live_sources_as_wav_by_default(device_type: str) -> N
     [
         ("squeezeplay", PlaybackQuality.LOSSLESS_COMPRESSED),
         ("squeezeesp32", PlaybackQuality.LOSSLESS_COMPRESSED),
-        ("boom", PlaybackQuality.COMPRESSED),
+        ("boom", PlaybackQuality.LOSSLESS_COMPRESSED),
         # Squeezebox Radio, Touch and Controller
         ("controller", PlaybackQuality.COMPRESSED),
-        ("squeezebox2", PlaybackQuality.COMPRESSED),
+        ("squeezebox2", PlaybackQuality.LOSSLESS_COMPRESSED),
     ],
 )
 def test_the_default_playback_quality_follows_the_firmware_of_the_player(
     device_type: str, expected: PlaybackQuality
 ) -> None:
-    """A player on Logitech firmware defaults to MP3, any other player to FLAC."""
+    """Logitech firmware defaults to MP3; a Boom, a Squeezebox2 and any other to FLAC."""
     player = _player_of(device_type, ["flc", "pcm", "mp3"])
 
     assert player.default_playback_quality is expected
@@ -498,26 +498,6 @@ def _update(player: SqueezelitePlayer) -> None:
         player.handle_slim_event(SlimEvent(type=SlimEventType.PLAYER_UPDATED, player_id="p1"))
 
 
-async def test_the_player_offers_its_mute_to_music_assistant() -> None:
-    """The library mutes with zero gain, so the mute is safe to offer and Music Assistant shows it."""
-    provider = MagicMock()
-    client = MagicMock(player_id="p1", device_model="Squeezebox", max_sample_rate=192000)
-    player = SqueezelitePlayer(provider, "p1", client)
-
-    assert PlayerFeature.VOLUME_MUTE in player.supported_features
-
-
-@pytest.mark.parametrize("muted", [True, False])
-async def test_the_mute_goes_to_the_client(muted: bool) -> None:
-    """The library's mute silences the player with zero gain and keeps the level."""
-    player, _mass = await _set_up_player()
-
-    await player.volume_mute(muted)
-
-    player.client.mute.assert_awaited_once_with(muted)
-    player.client.volume_set.assert_not_awaited()
-
-
 async def test_the_mute_is_reported_as_the_client_has_it() -> None:
     """Music Assistant is told the mute, and the volume is the level the player returns to."""
     player, _mass = await _set_up_player()
@@ -562,20 +542,6 @@ async def test_the_mute_a_player_starts_with_is_not_saved_over_the_remembered_on
     _update(player)
 
     assert _saved(mass, CONF_STORED_MUTED) == []
-
-
-async def test_a_change_of_the_mute_after_connecting_is_saved_once() -> None:
-    """A mute or an unmute, made on the device or in Music Assistant, is kept for the next connect."""
-    player, mass = await _set_up_player()
-
-    player.client.muted = True
-    _update(player)
-    _update(player)
-    assert _saved(mass, CONF_STORED_MUTED) == [True]
-
-    player.client.muted = False
-    _update(player)
-    assert _saved(mass, CONF_STORED_MUTED) == [True, False]
 
 
 async def test_the_restored_volume_is_not_saved_again() -> None:

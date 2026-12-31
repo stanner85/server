@@ -1141,12 +1141,9 @@ class SendspinSqueezeliteBridge:
         if _plays_mp3(self.protocol) and sample_rate in MP3_SAMPLE_RATES:
             content_type = ContentType.MP3
         elif (
-            (
-                self.protocol.output_codec == ContentType.FLAC
-                or (self._legacy_hardware and self.protocol.output_codec.is_lossless())
-            )
-            and "flc" in self._client.supported_codecs
-        ):
+            self.protocol.output_codec == ContentType.FLAC
+            or (self._legacy_hardware and self.protocol.output_codec.is_lossless())
+        ) and "flc" in self._client.supported_codecs:
             content_type = ContentType.FLAC
         output_channels = two_channel_output_mode(
             self.mass.streams.audio.get_output_channels(self.protocol, self.protocol.protocol_id)
