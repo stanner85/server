@@ -2093,3 +2093,20 @@ async def test_the_item_that_plays_next_gets_no_live_title() -> None:
     await asyncio.sleep(0)
 
     assert _sent_metadata(player)["title"] == LIVE_MEDIA.title
+
+
+async def test_the_display_settings_of_a_boom_reach_the_client() -> None:
+    """The clock format and the brightness of each power state are handed to the library."""
+    player, mass = _player_with_mocked_mass()
+    player._has_vfd = True
+    player.client = MagicMock(configure_display=AsyncMock())
+    stored = {"clock_12h": True, "brightness_on": "auto", "brightness_off": "0"}
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: stored.get(
+        key, default
+    )
+
+    await player._set_display()
+
+    assert player.client.clock_12h is True
+    assert player.client.brightness_on is None
+    assert player.client.brightness_off == 0

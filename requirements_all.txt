@@ -14,7 +14,7 @@ aiojellyfin==0.14.1
 aiolibdatachannel==2026.12.20
 aiomusiccast==0.16.0
 aiosendspin[server]==14.0.2
-aioslimproto @ git+https://github.com/stanner85/aioslimproto@fc496fca311198a6b5d3b1c42264a94d390cc714
+aioslimproto @ git+https://github.com/stanner85/aioslimproto@4791fb93887d6b3d96fa4f735f9efa759ba172bf
 aiosonos==0.5.2
 aiosqlite==0.22.1
 aiosxm==0.3.1

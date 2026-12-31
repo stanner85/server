@@ -14,6 +14,9 @@ CONF_PORT = "port"
 DEFAULT_SLIMPROTO_PORT = 3483
 CONF_DISPLAY = "display"
 CONF_CLOCK_12H = "clock_12h"
+CONF_BRIGHTNESS_ON = "brightness_on"
+CONF_BRIGHTNESS_OFF = "brightness_off"
+BRIGHTNESS_AUTO = "auto"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
 CONF_STORED_MUTED = "stored_muted"
@@ -65,6 +68,22 @@ CONF_ENTRY_CLOCK_12H = ConfigEntry(
     key=CONF_CLOCK_12H,
     type=ConfigEntryType.BOOLEAN,
     default_value=False,
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+CONF_ENTRY_BRIGHTNESS_ON = ConfigEntry(
+    key=CONF_BRIGHTNESS_ON,
+    type=ConfigEntryType.STRING,
+    default_value=BRIGHTNESS_AUTO,
+    options=[ConfigValueOption(x) for x in (BRIGHTNESS_AUTO, "5", "4", "3", "2", "1")],
+    required=False,
+    depends_on=CONF_DISPLAY,
+)
+CONF_ENTRY_BRIGHTNESS_OFF = ConfigEntry(
+    key=CONF_BRIGHTNESS_OFF,
+    type=ConfigEntryType.STRING,
+    default_value=BRIGHTNESS_AUTO,
+    options=[ConfigValueOption(x) for x in (BRIGHTNESS_AUTO, "5", "4", "3", "2", "1", "0")],
     required=False,
     depends_on=CONF_DISPLAY,
 )

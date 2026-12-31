@@ -24,6 +24,31 @@
       "label": "12-hour clock",
       "description": "Show the time as 9:05 PM instead of 21:05 on the clock the display shows while nothing plays."
     },
+    "brightness_on": {
+      "label": "Brightness when on",
+      "description": "How bright the display is while the player is on. Automatic follows the room on a Boom, which has a light sensor.",
+      "options": {
+        "auto": "Automatic",
+        "5": "5 (brightest)",
+        "4": "4",
+        "3": "3",
+        "2": "2",
+        "1": "1 (dimmest)"
+      }
+    },
+    "brightness_off": {
+      "label": "Brightness when off",
+      "description": "How bright the clock is while the player is turned off. Choose Display off for a dark screen.",
+      "options": {
+        "auto": "Automatic",
+        "5": "5 (brightest)",
+        "4": "4",
+        "3": "3",
+        "2": "2",
+        "1": "1 (dimmest)",
+        "0": "Display off"
+      }
+    },
     "visualization": {
       "label": "Visualization type",
       "description": "The type of visualization to show on the display during playback if the device supports this."

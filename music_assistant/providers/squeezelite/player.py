@@ -49,6 +49,8 @@ from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
     COMMUNITY_FIRMWARE_FIRST_MAJOR,
     COMMUNITY_FIRMWARE_MODELS,
+    CONF_ENTRY_BRIGHTNESS_OFF,
+    CONF_ENTRY_BRIGHTNESS_ON,
     CONF_ENTRY_CLOCK_12H,
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_TRACK_SELECT,
@@ -358,7 +360,11 @@ class SqueezelitePlayer(PlayerProtocol):
             else CONF_ENTRY_TRACK_SELECT,
             self._display_entry(),
             self._visualization_entry(),
-            *([CONF_ENTRY_CLOCK_12H] if self._has_vfd else []),
+            *(
+                [CONF_ENTRY_CLOCK_12H, CONF_ENTRY_BRIGHTNESS_ON, CONF_ENTRY_BRIGHTNESS_OFF]
+                if self._has_vfd
+                else []
+            ),
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
             await browseuser.config_entry(self.mass, self.protocol_id),
         ]
@@ -941,6 +947,13 @@ class SqueezelitePlayer(PlayerProtocol):
             )
         return CONF_ENTRY_VISUALIZATION
 
+    def _brightness(self, entry: ConfigEntry) -> int | None:
+        """Return the display brightness a setting holds, None for automatic."""
+        value = self.mass.config.get_protocol_value(
+            self.protocol_id, entry.key, entry.default_value
+        )
+        return int(value) if isinstance(value, str) and value.isdigit() else None
+
     async def _set_display(self) -> None:
         """Set the display config for a player."""
         display_enabled = self.mass.config.get_protocol_value(
@@ -960,6 +973,8 @@ class SqueezelitePlayer(PlayerProtocol):
                 CONF_ENTRY_CLOCK_12H.default_value,
             )
         )
+        self.client.brightness_on = self._brightness(CONF_ENTRY_BRIGHTNESS_ON)
+        self.client.brightness_off = self._brightness(CONF_ENTRY_BRIGHTNESS_OFF)
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled
         )
