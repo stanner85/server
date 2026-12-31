@@ -49,6 +49,7 @@ from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
     COMMUNITY_FIRMWARE_FIRST_MAJOR,
     COMMUNITY_FIRMWARE_MODELS,
+    CONF_ENTRY_CLOCK_12H,
     CONF_ENTRY_DISPLAY,
     CONF_ENTRY_TRACK_SELECT,
     CONF_ENTRY_VISUALIZATION,
@@ -357,6 +358,7 @@ class SqueezelitePlayer(PlayerProtocol):
             else CONF_ENTRY_TRACK_SELECT,
             self._display_entry(),
             self._visualization_entry(),
+            *([CONF_ENTRY_CLOCK_12H] if self._has_vfd else []),
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
             await browseuser.config_entry(self.mass, self.protocol_id),
         ]
@@ -950,6 +952,13 @@ class SqueezelitePlayer(PlayerProtocol):
             self.protocol_id,
             CONF_ENTRY_VISUALIZATION.key,
             self._visualization_entry().default_value,
+        )
+        self.client.clock_12h = bool(
+            self.mass.config.get_protocol_value(
+                self.protocol_id,
+                CONF_ENTRY_CLOCK_12H.key,
+                CONF_ENTRY_CLOCK_12H.default_value,
+            )
         )
         await self.client.configure_display(
             visualisation=SlimVisualisationType(visualization), disabled=not display_enabled

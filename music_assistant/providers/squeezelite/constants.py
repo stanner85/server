@@ -13,6 +13,7 @@ CONF_DISCOVERY = "discovery"
 CONF_PORT = "port"
 DEFAULT_SLIMPROTO_PORT = 3483
 CONF_DISPLAY = "display"
+CONF_CLOCK_12H = "clock_12h"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
 CONF_STORED_MUTED = "stored_muted"
@@ -59,6 +60,13 @@ CONF_ENTRY_DISPLAY = ConfigEntry(
     default_value=False,
     required=False,
     advanced=True,
+)
+CONF_ENTRY_CLOCK_12H = ConfigEntry(
+    key=CONF_CLOCK_12H,
+    type=ConfigEntryType.BOOLEAN,
+    default_value=False,
+    required=False,
+    depends_on=CONF_DISPLAY,
 )
 CONF_ENTRY_VISUALIZATION = ConfigEntry(
     key=CONF_VISUALIZATION,
