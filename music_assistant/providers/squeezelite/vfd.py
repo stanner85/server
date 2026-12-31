@@ -10,12 +10,18 @@ from aioslimproto.cli import SlimCLICommand
 from aioslimproto.models import ButtonCode, PlayerState, RemoteCode, VisualisationType
 from music_assistant_models.errors import MusicAssistantError
 
+from .constants import CONF_BASS, CONF_STEREO_XL, CONF_TREBLE
+
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from aioslimproto.client import SlimClient
 
     from .browselibrary import BrowseLibraryHandler
 
 PAGE_SIZE = 50
+TONE_CONTROLS = {CONF_BASS: "Bass", CONF_TREBLE: "Treble", CONF_STEREO_XL: "StereoXL"}
+STEREO_XL_LEVELS = ("Off", "Low", "Medium", "High")
 VISUALS = {
     VisualisationType.NONE: "Text only",
     VisualisationType.VU_METER_DIGITAL: "VU meter",
@@ -55,14 +61,27 @@ class Page:
     queue_index: int | None = None
     queue_size: int = 0
     current: bool = False
+    # the setting this page changes, instead of listing rows
+    tone: str | None = None
 
 
 class VFDMenu:
     """Drive the existing browse handler with physical and remote navigation keys."""
 
-    def __init__(self, client: SlimClient, browse: BrowseLibraryHandler) -> None:
-        """Bind navigation to a single player connection."""
+    def __init__(
+        self,
+        client: SlimClient,
+        browse: BrowseLibraryHandler,
+        adjust_tone: Callable[[str, int], Awaitable[int]] | None = None,
+    ) -> None:
+        """
+        Bind navigation to a single player connection.
+
+        :param adjust_tone: Adds a step to a tone setting and returns its value, for a
+            player that has tone controls.
+        """
         self.client = client
+        self._adjust_tone = adjust_tone
         self._browse = browse
         self._stack: list[Page] = []
         self._tree: list[dict[str, Any]] = []
@@ -72,17 +91,20 @@ class VFDMenu:
     async def handle(self, data: dict[str, int | str]) -> bool:
         """Return whether this event was consumed as a menu action."""
         step = 1
+        turned = False
         match data:
             case {"type": "ir", "code": int(code)}:
                 key = REMOTE.get(code)
             case {"type": "butn", "button": int(button)}:
                 key = BUTTONS.get(button)
+                turned = button in (ButtonCode.KNOB_LEFT, ButtonCode.KNOB_RIGHT)
             case {"type": "knob", "position": position}:
                 delta = (int(position) - self._position + 2**31) % 2**32 - 2**31
                 self._position = int(position)
                 if not delta:
                     return True
                 step = abs(delta)
+                turned = True
                 key = "down" if delta > 0 else "up"
             case {"type": "cli", "key": name}:
                 key = str(name).removeprefix("arrow_").removesuffix(".single")
@@ -96,12 +118,12 @@ class VFDMenu:
             if not self._stack and key in ("play", "add"):
                 return False
             try:
-                await self._navigate(key, step)
+                await self._navigate(key, step, turned)
             except MusicAssistantError, NotImplementedError:
                 await self.client.show_menu("Music Assistant", "Unavailable")
         return True
 
-    async def _navigate(self, key: str, step: int) -> None:
+    async def _navigate(self, key: str, step: int, turned: bool = False) -> None:
         if key == "visual" or (
             key == "now_playing"
             and not self._stack
@@ -128,8 +150,16 @@ class VFDMenu:
                 result = await self._browse(SlimCLICommand(self.client.player_id, "menu", [], {}))
                 self._tree = result["item_loop"]
                 self._node("home", "Squeezebox")
+                if self._adjust_tone:
+                    self._stack[-1].rows.append({"text": "Audio Settings", "tone_menu": True})
         elif key == "left":
             self._stack.pop()
+        elif tone := self._stack[-1].tone:
+            if key == "right":
+                self._stack.pop()
+            elif key in ("up", "down") and self._adjust_tone:
+                # the wheel moves down a list when turned right, but turns a value up
+                await self._adjust_tone(tone, step if (key == "up") != turned else -step)
         else:
             page = self._stack[-1]
             if page.queue_index is not None and page.queue_size:
@@ -157,10 +187,21 @@ class VFDMenu:
                     page.index = (page.index + (step if key == "down" else -step)) % len(page.rows)
                 else:
                     await self._select(page, key)
+        await self._show_page()
+
+    async def _show_page(self) -> None:
+        """Draw the top page, or the normal display when no menu is open."""
         if not self._stack:
             await self.client.show_menu()
             return
         page = self._stack[-1]
+        if page.tone and self._adjust_tone:
+            value = await self._adjust_tone(page.tone, 0)
+            if page.tone == CONF_STEREO_XL:
+                await self.client.show_menu(page.title, STEREO_XL_LEVELS[value])
+            else:
+                await self.client.show_menu(f"{page.title} (-23 to +23)", f"{value:+d}")
+            return
         if not page.rows:
             await self.client.show_menu(
                 page.title, "Queue empty" if page.queue_index is not None else "Empty"
@@ -246,6 +287,13 @@ class VFDMenu:
         title = row["text"].split("\n")[0]
         if "visual" in row:
             await self._set_visual(row["visual"])
+            return
+        if "tone_menu" in row:
+            rows = [{"text": text, "tone": name} for name, text in TONE_CONTROLS.items()]
+            self._stack.append(Page(title, rows))
+            return
+        if "tone" in row:
+            self._stack.append(Page(title, [], tone=row["tone"]))
             return
         if row.get("label") == "Visualizer":
             self._visual_menu()

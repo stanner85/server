@@ -73,6 +73,24 @@
       "label": "Night ends at",
       "description": "When the display returns to its normal brightness."
     },
+    "bass": {
+      "label": "Bass",
+      "description": "The Boom's own bass control. 0 is flat."
+    },
+    "treble": {
+      "label": "Treble",
+      "description": "The Boom's own treble control. 0 is flat."
+    },
+    "stereo_xl": {
+      "label": "StereoXL",
+      "description": "Makes the Boom's two speakers sound further apart.",
+      "options": {
+        "0": "Off",
+        "1": "Low",
+        "2": "Medium",
+        "3": "High"
+      }
+    },
     "visualization": {
       "label": "Visualization type",
       "description": "The type of visualization to show on the display during playback if the device supports this."

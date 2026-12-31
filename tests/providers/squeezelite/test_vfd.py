@@ -179,3 +179,39 @@ async def test_select_visual_with_remote() -> None:
         visualisation=VisualisationType.VU_METER_DIGITAL
     )
     client.show_menu.assert_awaited_with()
+
+
+async def test_the_wheel_of_a_boom_changes_its_tone() -> None:
+    """Audio Settings follows the library rows; turning right raises a value, as does up."""
+    client = MagicMock(powered=True, menu_active=True, player_id="boom", current_media=None)
+    client.show_menu = AsyncMock()
+    values = {"bass": 0, "treble": 0, "stereo_xl": 0}
+
+    async def adjust(key: str, step: int) -> int:
+        values[key] += step
+        return values[key]
+
+    browse = AsyncMock(return_value={"item_loop": [{"node": "home", "text": "Now Playing"}]})
+    menu = VFDMenu(client, browse, adjust)
+
+    async def press(*buttons: ButtonCode) -> None:
+        for button in buttons:
+            await menu.handle({"type": "butn", "button": button})
+
+    await press(ButtonCode.BACK, ButtonCode.KNOB_RIGHT)
+    client.show_menu.assert_awaited_with("Squeezebox (2 of 2)", "Audio Settings")
+    await press(ButtonCode.OK)
+    client.show_menu.assert_awaited_with("Audio Settings (1 of 3)", "Bass")
+    await press(ButtonCode.OK)
+    client.show_menu.assert_awaited_with("Bass (-23 to +23)", "+0")
+    await press(ButtonCode.KNOB_RIGHT, ButtonCode.KNOB_RIGHT)
+    client.show_menu.assert_awaited_with("Bass (-23 to +23)", "+2")
+    await press(ButtonCode.KNOB_LEFT, ButtonCode.DOWN, ButtonCode.DOWN)
+    client.show_menu.assert_awaited_with("Bass (-23 to +23)", "-1")
+    await press(ButtonCode.UP, ButtonCode.OK, ButtonCode.KNOB_LEFT)
+    client.show_menu.assert_awaited_with("Audio Settings (3 of 3)", "StereoXL")
+    await press(ButtonCode.OK, ButtonCode.KNOB_RIGHT)
+    client.show_menu.assert_awaited_with("StereoXL", "Low")
+    assert values == {"bass": 0, "treble": 0, "stereo_xl": 1}
+    await press(ButtonCode.BACK, ButtonCode.BACK)
+    client.show_menu.assert_awaited_with("Squeezebox (2 of 2)", "Audio Settings")

@@ -1585,6 +1585,7 @@ async def test_the_bridge_is_evaluated_when_the_config_of_the_protocol_is_loaded
     with (
         patch.object(player, "_set_preset_items", new=AsyncMock()),
         patch.object(player, "_set_display", new=AsyncMock()),
+        patch.object(player, "_send_tone", new=AsyncMock()),
         patch(
             "music_assistant.providers.squeezelite.player.evaluate_bridge_of", new=AsyncMock()
         ) as evaluate,
@@ -2122,3 +2123,28 @@ async def test_the_display_settings_of_a_boom_reach_the_client() -> None:
     assert player.client.night_brightness == 1
     assert player.client.night_start.isoformat("minutes") == "23:30"
     assert player.client.night_end.isoformat("minutes") == "07:00"
+
+
+async def test_the_tone_of_a_boom_is_stored_sent_and_limited() -> None:
+    """A step on the Boom is saved and sent with the other settings; the limits hold."""
+    player, mass = _player_with_mocked_mass()
+    player.client = MagicMock(device_type="boom", set_tone=AsyncMock(), set_stereo_xl=AsyncMock())
+    stored: dict[str, int | str] = {"bass": 22, "treble": -4, "stereo_xl": "1"}
+    mass.config.get_protocol_value.side_effect = lambda _pid, key, default=None: stored.get(
+        key, default
+    )
+    mass.config.set_protocol_value.side_effect = lambda _pid, key, value: stored.update(
+        {key: value}
+    )
+
+    assert await player._adjust_tone("bass", 0) == 22
+    player.client.set_tone.assert_not_awaited()
+    assert await player._adjust_tone("bass", 5) == 23
+    player.client.set_tone.assert_awaited_once_with(23, -4)
+    assert await player._adjust_tone("stereo_xl", 9) == 3
+    player.client.set_stereo_xl.assert_awaited_with(3)
+    assert stored == {"bass": 23, "treble": -4, "stereo_xl": "3"}
+
+    player.client = MagicMock(device_type="squeezelite", set_tone=AsyncMock())
+    await player._send_tone()
+    player.client.set_tone.assert_not_awaited()

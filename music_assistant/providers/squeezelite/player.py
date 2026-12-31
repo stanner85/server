@@ -50,6 +50,8 @@ from .browselibrary import art_ref_for_item, cover_icon
 from .constants import (
     COMMUNITY_FIRMWARE_FIRST_MAJOR,
     COMMUNITY_FIRMWARE_MODELS,
+    CONF_BASS,
+    CONF_ENTRY_BASS,
     CONF_ENTRY_BRIGHTNESS_OFF,
     CONF_ENTRY_BRIGHTNESS_ON,
     CONF_ENTRY_CLOCK_12H,
@@ -58,11 +60,15 @@ from .constants import (
     CONF_ENTRY_NIGHT_END,
     CONF_ENTRY_NIGHT_START,
     CONF_ENTRY_SHOW_DATE,
+    CONF_ENTRY_STEREO_XL,
     CONF_ENTRY_TRACK_SELECT,
+    CONF_ENTRY_TREBLE,
     CONF_ENTRY_VISUALIZATION,
+    CONF_STEREO_XL,
     CONF_STORED_MUTED,
     CONF_STORED_POWER,
     CONF_STORED_VOLUME,
+    CONF_TREBLE,
     LOGITECH_FIRMWARE_DEVICE_TYPES,
     LOW_SAMPLE_RATES,
     PLAYER_ARTWORK_SIZE,
@@ -234,6 +240,7 @@ class SqueezelitePlayer(PlayerProtocol):
         # set presets and display
         await self._set_preset_items()
         await self._set_display()
+        await self._send_tone()
         # not awaited: the attach of this protocol does not wait for its Sendspin bridge
         self.mass.create_task(evaluate_bridge_of(self.mass, self.protocol_id))
 
@@ -376,6 +383,11 @@ class SqueezelitePlayer(PlayerProtocol):
                     CONF_ENTRY_NIGHT_END,
                 ]
                 if self._has_vfd
+                else []
+            ),
+            *(
+                [CONF_ENTRY_BASS, CONF_ENTRY_TREBLE, CONF_ENTRY_STEREO_XL]
+                if self.client.device_type == "boom"
                 else []
             ),
             haextras.CONFIG_ENTRY,  # HA-EXTRAS
@@ -730,7 +742,11 @@ class SqueezelitePlayer(PlayerProtocol):
         if not self._has_vfd or self.client.display_control.disabled:
             return False
         if self._vfd_menu is None or self._vfd_menu.client is not self.client:
-            self._vfd_menu = VFDMenu(self.client, self._provider.browse_handler)
+            self._vfd_menu = VFDMenu(
+                self.client,
+                self._provider.browse_handler,
+                self._adjust_tone if self.client.device_type == "boom" else None,
+            )
         return await self._vfd_menu.handle(data)
 
     async def _cycle_sleep_timer(self) -> None:
@@ -976,6 +992,38 @@ class SqueezelitePlayer(PlayerProtocol):
             return dt_time.fromisoformat(str(value))
         except ValueError:
             return dt_time.fromisoformat(str(entry.default_value))
+
+    def _tone_value(self, key: str) -> int:
+        """Return a tone setting of a Boom, flat (or off) when it is unreadable."""
+        value = self.mass.config.get_protocol_value(self.protocol_id, key, 0)
+        try:
+            return int(cast("int | str", value))
+        except TypeError, ValueError:
+            return 0
+
+    async def _send_tone(self) -> None:
+        """Send a Boom its tone settings, which it does not keep itself."""
+        if self.client.device_type != "boom":
+            return
+        await self.client.set_tone(self._tone_value(CONF_BASS), self._tone_value(CONF_TREBLE))
+        await self.client.set_stereo_xl(self._tone_value(CONF_STEREO_XL))
+
+    async def _adjust_tone(self, key: str, step: int) -> int:
+        """
+        Change a tone setting from the menu of the Boom and return its value.
+
+        :param key: The key of the setting.
+        :param step: How much to add, 0 to only read the value.
+        """
+        value = self._tone_value(key)
+        low, high = (0, 3) if key == CONF_STEREO_XL else (-23, 23)
+        changed = max(low, min(high, value + step))
+        if changed != value:
+            self.mass.config.set_protocol_value(
+                self.protocol_id, key, str(changed) if key == CONF_STEREO_XL else changed
+            )
+            await self._send_tone()
+        return changed
 
     async def _set_display(self) -> None:
         """Set the display config for a player."""

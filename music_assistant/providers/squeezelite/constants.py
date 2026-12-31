@@ -22,6 +22,9 @@ CONF_NIGHT_START = "night_start"
 CONF_NIGHT_END = "night_end"
 NIGHT_BRIGHTNESS_SAME = "same"
 CONF_SHOW_DATE = "show_date"
+CONF_BASS = "bass"
+CONF_TREBLE = "treble"
+CONF_STEREO_XL = "stereo_xl"
 CONF_VISUALIZATION = "visualization"
 CONF_STORED_VOLUME = "stored_volume"
 CONF_STORED_MUTED = "stored_muted"
@@ -131,6 +134,28 @@ CONF_ENTRY_NIGHT_END = ConfigEntry(
     options=_TIME_OPTIONS,
     required=False,
     depends_on=CONF_DISPLAY,
+)
+# the tone controls of the audio chip of a Boom, with the limits LMS has for them
+CONF_ENTRY_BASS = ConfigEntry(
+    key=CONF_BASS,
+    type=ConfigEntryType.INTEGER,
+    range=(-23, 23),
+    default_value=0,
+    required=False,
+)
+CONF_ENTRY_TREBLE = ConfigEntry(
+    key=CONF_TREBLE,
+    type=ConfigEntryType.INTEGER,
+    range=(-23, 23),
+    default_value=0,
+    required=False,
+)
+CONF_ENTRY_STEREO_XL = ConfigEntry(
+    key=CONF_STEREO_XL,
+    type=ConfigEntryType.STRING,
+    default_value="0",
+    options=[ConfigValueOption(x) for x in ("0", "1", "2", "3")],
+    required=False,
 )
 CONF_ENTRY_VISUALIZATION = ConfigEntry(
     key=CONF_VISUALIZATION,
